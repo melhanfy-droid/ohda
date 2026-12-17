@@ -1,0 +1,1 @@
+{"description":"عهدة | Ohda — cloud backend (Node.js, zero external dependencies)","engines":{"node":">=24"},"main":"server.js","name":"ohda-backend","private":true,"scripts":{"start":"node server.js","test":"node test.mjs"},"version":"1.0.0"}
