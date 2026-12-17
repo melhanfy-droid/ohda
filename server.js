@@ -28,6 +28,8 @@ db.exec(`
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     name       TEXT NOT NULL,
     currency   TEXT NOT NULL DEFAULT 'SAR',
+    tax_number TEXT NOT NULL DEFAULT '',
+    commercial_registration TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
   );
 
@@ -67,6 +69,10 @@ db.exec(`
     project         TEXT NOT NULL DEFAULT '',
     supplier        TEXT NOT NULL DEFAULT '',
     payment_method  TEXT NOT NULL DEFAULT '',
+    payment_source  TEXT NOT NULL DEFAULT 'custody'
+                    CHECK (payment_source IN ('custody','personal','split')),
+    custody_amount  REAL NOT NULL DEFAULT 0,
+    personal_amount REAL NOT NULL DEFAULT 0,
     invoice_number  TEXT NOT NULL DEFAULT '',
     attachment_data TEXT,
     created_by      INTEGER NOT NULL REFERENCES users(id),
@@ -93,6 +99,11 @@ db.exec(`
   if (justAdded) {
     db.exec("ALTER TABLE companies ADD COLUMN currency TEXT NOT NULL DEFAULT 'SAR'");
   }
+  for (const col of ['tax_number', 'commercial_registration']) {
+    if (!cols.includes(col)) {
+      db.exec(`ALTER TABLE companies ADD COLUMN ${col} TEXT NOT NULL DEFAULT ''`);
+    }
+  }
   if (justAdded) {
     // One-time backfill from the manager's previously chosen currency.
     db.exec(`
@@ -101,6 +112,25 @@ db.exec(`
           WHERE users.company_id = companies.id AND users.role = 'manager'
           ORDER BY users.id LIMIT 1), 'SAR')`);
   }
+}
+
+// Migration: payment source split (custody money vs employee's own money).
+// Old movements are treated as paid fully from custody, so existing
+// balances do not change: custody_amount = amount, personal_amount = 0.
+{
+  const cols = db.prepare('PRAGMA table_info(movements)').all().map((c) => c.name);
+  if (!cols.includes('payment_source')) {
+    db.exec("ALTER TABLE movements ADD COLUMN payment_source TEXT NOT NULL DEFAULT 'custody'");
+  }
+  if (!cols.includes('custody_amount')) {
+    db.exec('ALTER TABLE movements ADD COLUMN custody_amount REAL NOT NULL DEFAULT 0');
+  }
+  if (!cols.includes('personal_amount')) {
+    db.exec('ALTER TABLE movements ADD COLUMN personal_amount REAL NOT NULL DEFAULT 0');
+  }
+  // Backfill any row not yet split (fresh rows always set both amounts).
+  db.exec(`UPDATE movements SET custody_amount = amount, personal_amount = 0
+           WHERE custody_amount = 0 AND personal_amount = 0`);
 }
 
 // ---------------------------------------------------------------- helpers
@@ -171,6 +201,42 @@ function validPassword(value, label = 'كلمة المرور') {
   if (value.length > 200) throw bad(`${label} طويلة جداً`);
   return value;
 }
+// Company identity numbers (recorded for documentation only — not verified
+// against any government registry; no such verification service is connected).
+// Flexible by design so non-Saudi companies are not rejected:
+//  - Tax/VAT number: Saudi VAT numbers are 15 digits starting and ending
+//    with 3; those are accepted as-is. Any other tax number of 10–20
+//    letters/digits is also accepted (other countries' formats).
+//  - Commercial registration: 7–15 digits (Saudi CRs are 10 digits).
+// Arabic-Indic digits, spaces and dashes are normalised away.
+function normaliseDigits(v) {
+  return String(v)
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[\s-]/g, '');
+}
+function validTaxNumber(value, { optional = false } = {}) {
+  const v = normaliseDigits(typeof value === 'string' ? value.trim() : '');
+  if (!v) {
+    if (optional) return '';
+    throw bad('الرقم الضريبي مطلوب');
+  }
+  if (!/^[A-Za-z0-9]{10,20}$/.test(v)) {
+    throw bad('الرقم الضريبي غير صحيح — السعودي 15 رقماً يبدأ وينتهي بـ3');
+  }
+  return v.toUpperCase();
+}
+function validCommercialRegistration(value, { optional = false } = {}) {
+  const v = normaliseDigits(typeof value === 'string' ? value.trim() : '');
+  if (!v) {
+    if (optional) return '';
+    throw bad('رقم السجل التجاري مطلوب');
+  }
+  if (!/^\d{7,15}$/.test(v)) {
+    throw bad('رقم السجل التجاري يجب أن يكون أرقاماً (7 إلى 15 رقماً)');
+  }
+  return v;
+}
 function validAmount(value) {
   const n = typeof value === 'string' ? Number(value) : value;
   if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) {
@@ -207,11 +273,17 @@ function publicUser(u) {
     mustChangePassword: !!u.must_change_password, active: !!u.active, createdAt: u.created_at,
   };
 }
-function publicCompany(c) {
+function publicCompany(c, { manager = false } = {}) {
   if (!c) return null;
   const sub = db.prepare('SELECT * FROM subscriptions WHERE company_id = ?').get(c.id);
   return {
     id: c.id, name: c.name, currency: c.currency || 'SAR', createdAt: c.created_at,
+    // Tax number / commercial registration are manager-only documentation
+    // data; employees never receive them.
+    ...(manager ? {
+      taxNumber: c.tax_number || '',
+      commercialRegistration: c.commercial_registration || '',
+    } : {}),
     subscription: sub ? {
       plan: sub.plan, status: sub.status, currentPeriodEnd: sub.current_period_end,
     } : null,
@@ -223,40 +295,74 @@ function publicMovement(m) {
     employeeName: m.employee_name !== undefined ? m.employee_name : undefined,
     type: m.type, amount: round2(m.amount), description: m.description,
     project: m.project, supplier: m.supplier, paymentMethod: m.payment_method,
+    paymentSource: m.payment_source || 'custody',
+    custodyAmount: round2(m.custody_amount != null ? m.custody_amount : m.amount),
+    personalAmount: round2(m.personal_amount || 0),
     invoiceNumber: m.invoice_number, hasAttachment: !!m.attachment_data,
+    // Running custody balance right after this movement (full amount counts,
+    // may be negative); present on list queries, absent on single inserts.
+    ...(m.balance_after !== undefined && m.balance_after !== null
+      ? { balanceAfter: round2(m.balance_after) } : {}),
     createdBy: m.created_by, createdAt: m.created_at,
   };
 }
 
-// Balance is derived ONLY from movement type + amount:
-// custody is positive, expense and return are negative.
+// Balance is derived ONLY from movement type + total amount, exactly as
+// before: custody received is positive, the FULL expense amount and returns
+// are negative — the balance may go negative (custody 200, expense 400 =>
+// -200). The payment-source split (custody part / personal part) is
+// DOCUMENTATION on the movement/invoice only, so it can be seen later who
+// paid what; it does NOT change the balance calculation.
 function totalsFor(where, params) {
   const row = db.prepare(`
     SELECT
       COALESCE(SUM(CASE WHEN type='custody' THEN amount ELSE 0 END),0) AS custody,
       COALESCE(SUM(CASE WHEN type='expense' THEN amount ELSE 0 END),0) AS expenses,
+      COALESCE(SUM(CASE WHEN type='expense' THEN custody_amount ELSE 0 END),0) AS custody_expenses,
+      COALESCE(SUM(CASE WHEN type='expense' THEN personal_amount ELSE 0 END),0) AS personal_expenses,
       COALESCE(SUM(CASE WHEN type='return'  THEN amount ELSE 0 END),0) AS returns
     FROM movements WHERE ${where}`).get(...params);
   const custody = round2(row.custody), expenses = round2(row.expenses), returns = round2(row.returns);
-  return { custody, expenses, returns, balance: round2(custody - expenses - returns) };
+  const custodyExpenses = round2(row.custody_expenses);
+  const personalExpenses = round2(row.personal_expenses);
+  return {
+    custody, expenses, custodyExpenses, personalExpenses,
+    personalDue: personalExpenses, returns,
+    balance: round2(custody - expenses - returns),
+  };
 }
 const employeeTotals = (employeeId) => totalsFor('employee_id = ?', [employeeId]);
 const employeeBalance = (employeeId) => employeeTotals(employeeId).balance;
 
 function insertMovement({ companyId, employeeId, type, amount, description = '', project = '',
-  supplier = '', paymentMethod = '', invoiceNumber = '', attachmentData = null, createdBy }) {
+  supplier = '', paymentMethod = '', paymentSource = 'custody',
+  custodyAmount = null, personalAmount = null,
+  invoiceNumber = '', attachmentData = null, createdBy }) {
+  if (custodyAmount === null) custodyAmount = amount;
+  if (personalAmount === null) personalAmount = 0;
   const info = db.prepare(`
     INSERT INTO movements (company_id, employee_id, type, amount, description, project,
-      supplier, payment_method, invoice_number, attachment_data, created_by, created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+      supplier, payment_method, payment_source, custody_amount, personal_amount,
+      invoice_number, attachment_data, created_by, created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     .run(companyId, employeeId, type, amount, description, project, supplier,
-      paymentMethod, invoiceNumber, attachmentData, createdBy, nowIso());
+      paymentMethod, paymentSource, custodyAmount, personalAmount,
+      invoiceNumber, attachmentData, createdBy, nowIso());
   return db.prepare('SELECT * FROM movements WHERE id = ?').get(Number(info.lastInsertRowid));
 }
 function movementsQuery(where, params, limit = 1000) {
+  // balance_after is computed over the employee's FULL history in the inner
+  // query (window before the outer filter), so filtered lists — latest
+  // expenses, a report period — still show the true running balance.
   return db.prepare(`
-    SELECT m.*, u.name AS employee_name
-    FROM movements m JOIN users u ON u.id = m.employee_id
+    SELECT * FROM (
+      SELECT m.*, u.name AS employee_name,
+        SUM(CASE WHEN m.type = 'custody' THEN m.amount ELSE -m.amount END)
+          OVER (PARTITION BY m.employee_id
+                ORDER BY m.created_at ASC, m.id ASC
+                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS balance_after
+      FROM movements m JOIN users u ON u.id = m.employee_id
+    ) m
     WHERE ${where} ORDER BY m.created_at DESC, m.id DESC LIMIT ?`)
     .all(...params, limit).map(publicMovement);
 }
@@ -275,6 +381,8 @@ function employeeSummary(emp) {
     id: emp.id, name: emp.name, email: emp.email, department: emp.department,
     active: !!emp.active, mustChangePassword: !!emp.must_change_password,
     balance: t.balance, custodyTotal: t.custody, expenseTotal: t.expenses,
+    custodyExpenseTotal: t.custodyExpenses, personalExpenseTotal: t.personalExpenses,
+    personalDue: t.personalDue,
     returnTotal: t.returns, lastMovementAt: last.at || null,
   };
 }
@@ -337,6 +445,44 @@ function requireEmployee(user) {
   if (user.role !== 'employee') throw forbidden('هذه العملية للموظفين فقط');
 }
 
+// Expense payment source (documentation only, balance uses total amount):
+// 'custody' (all from custody money), 'personal'
+// (all from the employee's own money), or 'split'
+// (part custody, part personal; the two parts must add up to the amount).
+// Missing fields default to fully-from-custody for older clients.
+function validPaymentSplit(body, amount) {
+  let source = body.paymentSource ?? body.payment_source;
+  if (source === undefined || source === null || source === '') {
+    if ((body.custodyAmount ?? body.custody_amount) === undefined && (body.personalAmount ?? body.personal_amount) === undefined) {
+      return { paymentSource: 'custody', custodyAmount: amount, personalAmount: 0 };
+    }
+const cp0 = Number(body.custodyAmount ?? body.custody_amount);
+    const pp0 = Number(body.personalAmount ?? body.personal_amount);
+    source = pp0 > 0 && !(cp0 > 0) ? 'personal' : cp0 > 0 && !(pp0 > 0) ? 'custody' : 'split';
+  }
+  if (!['custody', 'personal', 'split'].includes(source)) {
+    throw bad('مصدر الدفع يجب أن يكون من العهدة أو شخصي أو الاثنين');
+  }
+  if (source === 'custody') return { paymentSource: source, custodyAmount: amount, personalAmount: 0 };
+  if (source === 'personal') return { paymentSource: source, custodyAmount: 0, personalAmount: amount };
+  const part = (v, label) => {
+    const n = typeof v === 'string' ? Number(v) : v;
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) {
+      throw bad(`${label} يجب أن يكون رقماً لا يقل عن صفر`);
+    }
+    return round2(n);
+  };
+  const custodyAmount = part(body.custodyAmount ?? body.custody_amount, 'المدفوع من العهدة');
+  const personalAmount = part(body.personalAmount ?? body.personal_amount, 'المدفوع شخصياً');
+  if (custodyAmount <= 0 || personalAmount <= 0) {
+    throw bad('عند اختيار «الاثنان» يجب أن يكون كل جزء أكبر من صفر');
+  }
+  if (Math.abs(round2(custodyAmount + personalAmount) - amount) > 0.005) {
+    throw bad('مجموع المدفوع من العهدة والمدفوع شخصياً يجب أن يساوي مبلغ المصروف');
+  }
+  return { paymentSource: source, custodyAmount, personalAmount };
+}
+
 // ---------------------------------------------------------------- handlers
 const routes = [];
 function route(method, pattern, handler, { auth = true } = {}) {
@@ -355,6 +501,10 @@ route('POST', '/api/auth/setup-manager', ({ body }) => {
   const name = reqString(body, 'name', 'الاسم');
   const email = validEmail(body);
   const password = validPassword(body.password);
+  // Optional at registration: a company may document them now or complete
+  // them later from manager settings; format is checked when entered.
+  const taxNumber = validTaxNumber(body.taxNumber, { optional: true });
+  const commercialRegistration = validCommercialRegistration(body.commercialRegistration, { optional: true });
   const currency = optString(body, 'currency', { max: 10, fallback: 'SAR' }) || 'SAR';
   const language = optString(body, 'language', { max: 10, fallback: 'ar' }) || 'ar';
   if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
@@ -363,8 +513,9 @@ route('POST', '/api/auth/setup-manager', ({ body }) => {
   let user;
   db.exec('BEGIN');
   try {
-    const company = db.prepare('INSERT INTO companies (name, currency, created_at) VALUES (?,?,?)')
-      .run(companyName, currency, nowIso());
+    const company = db.prepare(
+      'INSERT INTO companies (name, currency, tax_number, commercial_registration, created_at) VALUES (?,?,?,?,?)')
+      .run(companyName, currency, taxNumber, commercialRegistration, nowIso());
     const companyId = Number(company.lastInsertRowid);
     const info = db.prepare(`
       INSERT INTO users (company_id, role, name, email, password_hash, department,
@@ -378,7 +529,11 @@ route('POST', '/api/auth/setup-manager', ({ body }) => {
     user = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(info.lastInsertRowid));
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
-  return { status: 201, data: { token: createSession(user.id), user: publicUser(user) } };
+  const company = db.prepare('SELECT * FROM companies WHERE id = ?').get(user.company_id);
+  return {
+    status: 201,
+    data: { token: createSession(user.id), user: publicUser(user), company: publicCompany(company, { manager: true }) },
+  };
 }, { auth: false });
 
 route('POST', '/api/auth/login', ({ body }) => {
@@ -411,7 +566,7 @@ route('POST', '/api/auth/logout', ({ session }) => {
 
 route('GET', '/api/me', ({ user }) => {
   const company = db.prepare('SELECT * FROM companies WHERE id = ?').get(user.company_id);
-  return { user: publicUser(user), company: publicCompany(company) };
+  return { user: publicUser(user), company: publicCompany(company, { manager: user.role === 'manager' }) };
 });
 
 route('PATCH', '/api/me/preferences', ({ body, user }) => {
@@ -445,7 +600,7 @@ route('GET', '/api/manager/dashboard', ({ user }) => {
     .all(user.company_id);
   const t = totalsFor('company_id = ?', [user.company_id]);
   return {
-    company: publicCompany(company),
+    company: publicCompany(company, { manager: true }),
     totals: { ...t, employees: employees.length },
     employees: employees.map(employeeSummary),
     latestExpenses: movementsQuery("m.company_id = ? AND m.type = 'expense'",
@@ -457,15 +612,22 @@ route('PATCH', '/api/manager/company', ({ body, user }) => {
   requireManager(user);
   const company = db.prepare('SELECT * FROM companies WHERE id = ?').get(user.company_id);
   let { name, currency } = company;
+  let taxNumber = company.tax_number || '';
+  let commercialRegistration = company.commercial_registration || '';
   if (body.name !== undefined) name = reqString(body, 'name', 'اسم الشركة');
   if (body.currency !== undefined) {
     currency = optString(body, 'currency', { max: 10 }).toUpperCase();
     if (!/^[A-Z]{3}$/.test(currency)) throw bad('رمز العملة غير صحيح');
   }
-  db.prepare('UPDATE companies SET name = ?, currency = ? WHERE id = ?')
-    .run(name, currency, user.company_id);
+  if (body.taxNumber !== undefined) taxNumber = validTaxNumber(body.taxNumber, { optional: true });
+  if (body.commercialRegistration !== undefined) {
+    commercialRegistration = validCommercialRegistration(body.commercialRegistration, { optional: true });
+  }
+  db.prepare(
+    'UPDATE companies SET name = ?, currency = ?, tax_number = ?, commercial_registration = ? WHERE id = ?')
+    .run(name, currency, taxNumber, commercialRegistration, user.company_id);
   const fresh = db.prepare('SELECT * FROM companies WHERE id = ?').get(user.company_id);
-  return { company: publicCompany(fresh) };
+  return { company: publicCompany(fresh, { manager: true }) };
 });
 
 route('POST', '/api/manager/employees', ({ body, user }) => {
@@ -588,9 +750,13 @@ route('POST', '/api/employee/movements', ({ body, user }) => {
   if (body.type !== 'expense' && body.type !== 'return') {
     throw bad('نوع الحركة يجب أن يكون expense أو return');
   }
+  const amount = validAmount(body.amount);
+  const split = body.type === 'expense'
+    ? validPaymentSplit(body, amount)
+    : { paymentSource: 'custody', custodyAmount: amount, personalAmount: 0 };
   const movement = insertMovement({
     companyId: user.company_id, employeeId: user.id, type: body.type,
-    amount: validAmount(body.amount),
+    amount, ...split,
     description: optString(body, 'description'),
     project: optString(body, 'project'),
     supplier: optString(body, 'supplier'),
@@ -601,7 +767,10 @@ route('POST', '/api/employee/movements', ({ body, user }) => {
   });
   return {
     status: 201,
-    data: { movement: publicMovement(movement), balance: employeeBalance(user.id) },
+    data: {
+      movement: publicMovement(movement), balance: employeeBalance(user.id),
+      totals: employeeTotals(user.id),
+    },
   };
 });
 
@@ -673,7 +842,7 @@ route('GET', '/api/report', ({ query, user }) => {
   return {
     scope: user.role === 'employee' ? 'own' : (subjectId ? 'employee' : 'company'),
     currency: companyCurrency(user.company_id),
-    company: publicCompany(company),
+    company: publicCompany(company, { manager: user.role === 'manager' }),
     employee: subjectId ? (() => {
       const e = db.prepare('SELECT * FROM users WHERE id = ?').get(subjectId);
       return e ? { id: e.id, name: e.name, email: e.email, department: e.department } : null;
