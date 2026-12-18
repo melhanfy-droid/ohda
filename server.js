@@ -4,7 +4,9 @@
  * Node.js only, zero external dependencies:
  *   node:http + node:sqlite (built into Node 24) + crypto scrypt.
  * Run:  node server.js
- * Env:  PORT (default 3000), OHDA_DB (default ./ohda.db)
+ * Env:  PORT (default 3000), OHDA_DB (default ./ohda.db),
+ *       OHDA_OWNER_EMAIL (program owner: a manager whose email matches it
+ *       gets the /api/owner/* endpoints; unset = no owner endpoints)
  */
 const http = require('node:http');
 const crypto = require('node:crypto');
@@ -15,8 +17,30 @@ const PORT = Number(process.env.PORT || 3000);
 const DB_PATH = process.env.OHDA_DB || path.join(__dirname, 'ohda.db');
 const MAX_BODY_BYTES = 4 * 1024 * 1024; // attachment data URL (~2MB binary) + JSON overhead
 const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024; // decoded size
-const SESSION_DAYS = 30;
+const SESSION_DAYS = 30; // sliding: active sessions are renewed (see authenticate)
 const TRIAL_DAYS = 14;
+const SERVER_VERSION = '2026-12-18.4';
+const MAX_AVATAR_BYTES = 512 * 1024; // decoded profile photo size
+// Program owner: only a manager account whose email exactly matches this
+// environment variable (case-insensitive) may use /api/owner/*. The value
+// itself is never returned by any endpoint.
+const OWNER_EMAIL = String(process.env.OHDA_OWNER_EMAIL || '').trim().toLowerCase();
+// Subscription plans and their active-employee limits (null = unlimited).
+// The owner may override a company's limit per company (employee_limit).
+// There is no payment gateway: the owner activates/changes plans manually
+// after payment happens outside the system.
+const PLAN_EMPLOYEE_LIMITS = { trial: 5, basic: 10, pro: 30, enterprise: null };
+const PLAN_LABELS = {
+  trial: 'تجريبية', basic: 'أساسية', pro: 'احترافية', enterprise: 'مؤسسات',
+};
+const SUBSCRIPTION_STATUSES = ['trialing', 'active', 'past_due', 'suspended', 'cancelled'];
+// After a trial/paid period ends the company keeps FULL access for this
+// grace period (with visible alerts), then drops to read-only — data is
+// never deleted and reading/exporting keeps working. No silent cut-off.
+const SUBSCRIPTION_GRACE_DAYS = 7;
+const MISSING_ATTACHMENT_DAYS = 7; // expense without document older than this alerts
+const STALE_CUSTODY_DAYS = 30; // unsettled custody period at least this old alerts
+const DUPLICATE_WINDOW_DAYS = 7; // same amount+supplier within this window warns
 
 // ---------------------------------------------------------------- database
 const db = new DatabaseSync(DB_PATH);
@@ -30,6 +54,7 @@ db.exec(`
     currency   TEXT NOT NULL DEFAULT 'SAR',
     tax_number TEXT NOT NULL DEFAULT '',
     commercial_registration TEXT NOT NULL DEFAULT '',
+    low_balance_threshold REAL,
     created_at TEXT NOT NULL
   );
 
@@ -43,6 +68,8 @@ db.exec(`
     must_change_password INTEGER NOT NULL DEFAULT 0,
     active               INTEGER NOT NULL DEFAULT 1,
     department           TEXT NOT NULL DEFAULT '',
+    avatar_data          TEXT,
+    low_balance_threshold REAL,
     language             TEXT NOT NULL DEFAULT 'ar',
     currency             TEXT NOT NULL DEFAULT 'SAR',
     theme                TEXT NOT NULL DEFAULT 'light',
@@ -75,6 +102,11 @@ db.exec(`
     personal_amount REAL NOT NULL DEFAULT 0,
     invoice_number  TEXT NOT NULL DEFAULT '',
     attachment_data TEXT,
+    approval_status TEXT NOT NULL DEFAULT 'approved'
+                    CHECK (approval_status IN ('pending','approved','rejected')),
+    approval_decided_by INTEGER REFERENCES users(id),
+    approval_decided_at TEXT,
+    approval_note   TEXT NOT NULL DEFAULT '',
     created_by      INTEGER NOT NULL REFERENCES users(id),
     created_at      TEXT NOT NULL
   );
@@ -86,9 +118,50 @@ db.exec(`
     company_id         INTEGER NOT NULL UNIQUE REFERENCES companies(id),
     plan               TEXT NOT NULL DEFAULT 'trial',
     status             TEXT NOT NULL DEFAULT 'trialing',
+    employee_limit     INTEGER,
     current_period_end TEXT NOT NULL,
     created_at         TEXT NOT NULL
   );
+
+  -- In-app notifications (no SMS / push service is connected).
+  CREATE TABLE IF NOT EXISTS notifications (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id        INTEGER NOT NULL REFERENCES companies(id),
+    recipient_user_id INTEGER NOT NULL REFERENCES users(id),
+    type              TEXT NOT NULL,
+    title             TEXT NOT NULL,
+    body              TEXT NOT NULL DEFAULT '',
+    movement_id       INTEGER REFERENCES movements(id) ON DELETE SET NULL,
+    employee_id       INTEGER REFERENCES users(id),
+    read_at           TEXT,
+    created_at        TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_notifications_recipient
+    ON notifications(recipient_user_id, read_at, created_at);
+
+  -- Custody settlement / period closing: a snapshot report of the period
+  -- since the previous settlement. Closing never creates a fake cash
+  -- movement and never deletes history; the closing balance is carried
+  -- forward explicitly as the opening balance of the new period.
+  CREATE TABLE IF NOT EXISTS settlements (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id       INTEGER NOT NULL REFERENCES companies(id),
+    employee_id      INTEGER NOT NULL REFERENCES users(id),
+    period_start_at  TEXT,
+    settled_at       TEXT NOT NULL,
+    from_movement_id INTEGER NOT NULL DEFAULT 0,
+    to_movement_id   INTEGER NOT NULL DEFAULT 0,
+    opening_balance  REAL NOT NULL DEFAULT 0,
+    received_total   REAL NOT NULL DEFAULT 0,
+    expense_total    REAL NOT NULL DEFAULT 0,
+    return_total     REAL NOT NULL DEFAULT 0,
+    closing_balance  REAL NOT NULL DEFAULT 0,
+    carried_balance  REAL NOT NULL DEFAULT 0,
+    note             TEXT NOT NULL DEFAULT '',
+    created_by       INTEGER NOT NULL REFERENCES users(id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_settlements_employee
+    ON settlements(employee_id, settled_at);
 `);
 
 // Migration for databases created before company-level currency existed:
@@ -133,17 +206,85 @@ db.exec(`
            WHERE custody_amount = 0 AND personal_amount = 0`);
 }
 
+// Migration: profile photo (avatar) per user, stored as a small data URL.
+// Old accounts simply have no photo and keep showing their initials.
+{
+  const cols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+  if (!cols.includes('avatar_data')) {
+    db.exec('ALTER TABLE users ADD COLUMN avatar_data TEXT');
+  }
+}
+
+// Migration (2026-12-18.3/.4): low-balance alert thresholds (per user and
+// per company), per-company employee-limit override, and expense approval
+// status. The notifications/settlements tables are created above with
+// CREATE TABLE IF NOT EXISTS, which also covers old databases. All new
+// columns are nullable/defaulted, so old rows keep their exact meaning:
+// every pre-approval movement (including old expenses) is 'approved', so
+// existing balances do not change. A legacy movements.category column, if
+// present in an old database, is simply ignored — never read or returned.
+{
+  const addColumn = (table, column, ddl) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+    if (!cols.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  };
+  addColumn('movements', 'approval_status',
+    "approval_status TEXT NOT NULL DEFAULT 'approved'");
+  addColumn('movements', 'approval_decided_by', 'approval_decided_by INTEGER');
+  addColumn('movements', 'approval_decided_at', 'approval_decided_at TEXT');
+  addColumn('movements', 'approval_note', "approval_note TEXT NOT NULL DEFAULT ''");
+  db.exec(`UPDATE movements SET approval_status = 'approved'
+           WHERE approval_status IS NULL
+              OR approval_status NOT IN ('pending','approved','rejected')`);
+  addColumn('users', 'low_balance_threshold', 'low_balance_threshold REAL');
+  addColumn('companies', 'low_balance_threshold', 'low_balance_threshold REAL');
+  addColumn('subscriptions', 'employee_limit', 'employee_limit INTEGER');
+  // A company from a very old database might have no subscription row.
+  // Give it a fresh 14-day trial from migration time instead of expiring
+  // it instantly — no silent cut-off.
+  const periodEnd = new Date(Date.now() + TRIAL_DAYS * 86400e3).toISOString();
+  db.prepare(`
+    INSERT INTO subscriptions (company_id, plan, status, current_period_end, created_at)
+    SELECT id, 'trial', 'trialing', ?, ? FROM companies
+    WHERE id NOT IN (SELECT company_id FROM subscriptions)`)
+    .run(periodEnd, new Date().toISOString());
+}
+
 // ---------------------------------------------------------------- helpers
 const nowIso = () => new Date().toISOString();
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
 class ApiError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  constructor(status, message, code = null) {
+    super(message); this.status = status; this.code = code;
+  }
 }
 const bad = (msg) => new ApiError(400, msg);
 const unauthorized = (msg = 'غير مصرح، سجّل الدخول أولاً') => new ApiError(401, msg);
 const forbidden = (msg = 'ليست لديك صلاحية لهذا الإجراء') => new ApiError(403, msg);
 const notFound = (msg = 'غير موجود') => new ApiError(404, msg);
+
+// Failed-login throttle: 8 failures per email+IP within 15 minutes locks
+// further attempts until the window passes. Success clears the counter.
+const loginFailures = new Map();
+const LOGIN_MAX_FAILURES = 8;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+function loginKey(email, ip) { return `${email}|${ip || 'unknown'}`; }
+function checkLoginThrottle(email, ip) {
+  const rec = loginFailures.get(loginKey(email, ip));
+  if (rec && Date.now() - rec.firstAt < LOGIN_WINDOW_MS && rec.count >= LOGIN_MAX_FAILURES) {
+    throw new ApiError(429, 'محاولات دخول كثيرة غير ناجحة، انتظر 15 دقيقة ثم حاول مرة أخرى');
+  }
+}
+function recordLoginFailure(email, ip) {
+  const key = loginKey(email, ip);
+  const now = Date.now();
+  const rec = loginFailures.get(key);
+  if (!rec || now - rec.firstAt >= LOGIN_WINDOW_MS) loginFailures.set(key, { count: 1, firstAt: now });
+  else rec.count += 1;
+  if (loginFailures.size > 5000) loginFailures.clear();
+}
+function clearLoginFailures(email, ip) { loginFailures.delete(loginKey(email, ip)); }
 
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -168,10 +309,10 @@ const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
 function createSession(userId) {
   const token = crypto.randomBytes(32).toString('hex');
-  const expires = new Date(Date.now() + SESSION_DAYS * 86400e3).toISOString();
+  const expiresAt = new Date(Date.now() + SESSION_DAYS * 86400e3).toISOString();
   db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?,?,?,?)')
-    .run(sha256(token), userId, expires, nowIso());
-  return token;
+    .run(sha256(token), userId, expiresAt, nowIso());
+  return { token, expiresAt };
 }
 
 // validation
@@ -258,6 +399,18 @@ function validAttachment(value) {
   return value;
 }
 
+function validAvatar(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string') throw bad('الصورة الشخصية غير صحيحة');
+  const m = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(value.trim());
+  if (!m) throw bad('الصورة الشخصية يجب أن تكون صورة JPEG أو PNG أو WebP');
+  const approxBytes = Math.floor((m[2].replace(/\s/g, '').length * 3) / 4);
+  if (approxBytes > MAX_AVATAR_BYTES) {
+    throw bad('حجم الصورة الشخصية كبير جداً — الحد الأقصى نصف ميجابايت بعد الضغط');
+  }
+  return value.trim();
+}
+
 // serializers
 // Currency belongs to the company and is set by the financial manager only;
 // every user of the company sees that same currency.
@@ -265,40 +418,131 @@ function companyCurrency(companyId) {
   const row = db.prepare('SELECT currency FROM companies WHERE id = ?').get(companyId);
   return (row && row.currency) || 'SAR';
 }
+// The program owner is a manager whose email matches OHDA_OWNER_EMAIL.
+// Employees can never be owner, even if the variable held their email.
+const isOwner = (u) => !!OWNER_EMAIL && u.role === 'manager' &&
+  String(u.email).toLowerCase() === OWNER_EMAIL;
+
+function activeEmployeeCount(companyId) {
+  return db.prepare(
+    "SELECT COUNT(*) AS n FROM users WHERE company_id = ? AND role = 'employee' AND active = 1")
+    .get(companyId).n;
+}
+// Full subscription picture with the effective (time-aware) status.
+// status = stored status; effectiveStatus folds in the clock:
+//   trialing/active/past_due before period end  -> itself, full access
+//   period ended, within SUBSCRIPTION_GRACE_DAYS -> 'trial_expired' (trial)
+//     or 'past_due' (paid), still FULL access, inGracePeriod = true
+//   grace over -> 'expired', accessLevel 'read_only' (login/read/export
+//     keep working, creating movements/employees is blocked with a clear
+//     message; nothing is deleted)
+//   suspended/cancelled (owner action) -> read_only immediately.
+function subscriptionInfo(companyId) {
+  const sub = db.prepare('SELECT * FROM subscriptions WHERE company_id = ?').get(companyId);
+  const plan = sub && PLAN_EMPLOYEE_LIMITS[sub.plan] !== undefined ? sub.plan : 'trial';
+  const status = sub ? sub.status : 'trialing';
+  const periodEnd = sub ? sub.current_period_end : null;
+  const endMs = periodEnd ? Date.parse(periodEnd) : NaN;
+  const now = Date.now();
+  const graceEndsMs = Number.isNaN(endMs) ? NaN : endMs + SUBSCRIPTION_GRACE_DAYS * 86400e3;
+  let effectiveStatus = status;
+  let accessLevel = 'full';
+  let inGracePeriod = false;
+  if (status === 'suspended' || status === 'cancelled') {
+    accessLevel = 'read_only';
+  } else if (!Number.isNaN(endMs) && now > endMs) {
+    if (now <= graceEndsMs) {
+      inGracePeriod = true;
+      effectiveStatus = plan === 'trial' ? 'trial_expired' : 'past_due';
+    } else {
+      effectiveStatus = 'expired';
+      accessLevel = 'read_only';
+    }
+  }
+  const override = sub && sub.employee_limit !== null && sub.employee_limit !== undefined
+    ? sub.employee_limit : null;
+  return {
+    plan, planLabel: PLAN_LABELS[plan], status, effectiveStatus,
+    isTrial: plan === 'trial',
+    currentPeriodEnd: periodEnd,
+    trialEndsAt: plan === 'trial' ? periodEnd : null,
+    daysRemaining: Number.isNaN(endMs) ? null
+      : Math.max(0, Math.ceil((endMs - now) / 86400e3)),
+    graceEndsAt: Number.isNaN(graceEndsMs) ? null : new Date(graceEndsMs).toISOString(),
+    inGracePeriod, accessLevel,
+    employeeLimit: override !== null ? override : PLAN_EMPLOYEE_LIMITS[plan],
+    employeeLimitOverride: override,
+    employeeCount: activeEmployeeCount(companyId),
+  };
+}
+// Block writes that create financial records when the subscription is
+// read-only, with an explicit reason — never a silent failure.
+function requireWritableSubscription(companyId) {
+  const sub = subscriptionInfo(companyId);
+  if (sub.accessLevel === 'read_only') {
+    throw new ApiError(403,
+      'انتهت فترة اشتراك الشركة، الحساب الآن للاطلاع والتقارير فقط وبياناتك محفوظة. جدّد الاشتراك لاستئناف الإضافة',
+      'subscription_read_only');
+  }
+  return sub;
+}
+function requireEmployeeSlot(companyId) {
+  const sub = subscriptionInfo(companyId);
+  if (sub.employeeLimit !== null && sub.employeeCount >= sub.employeeLimit) {
+    throw new ApiError(403,
+      `وصلت إلى حد الموظفين في باقتك (${sub.employeeLimit} موظفاً في باقة «${sub.planLabel}»). رقِّ الباقة لإضافة موظفين أكثر`,
+      'employee_limit_reached');
+  }
+  return sub;
+}
 function publicUser(u) {
   return {
     id: u.id, companyId: u.company_id, role: u.role, name: u.name, email: u.email,
     department: u.department, language: u.language,
     currency: companyCurrency(u.company_id), theme: u.theme,
     mustChangePassword: !!u.must_change_password, active: !!u.active, createdAt: u.created_at,
+    avatarDataUrl: u.avatar_data || null,
+    isOwner: isOwner(u),
+    lowBalanceThreshold: u.low_balance_threshold != null ? round2(u.low_balance_threshold) : null,
   };
 }
 function publicCompany(c, { manager = false } = {}) {
   if (!c) return null;
-  const sub = db.prepare('SELECT * FROM subscriptions WHERE company_id = ?').get(c.id);
   return {
     id: c.id, name: c.name, currency: c.currency || 'SAR', createdAt: c.created_at,
+    lowBalanceThreshold: c.low_balance_threshold != null
+      ? round2(c.low_balance_threshold) : null,
     // Tax number / commercial registration are manager-only documentation
     // data; employees never receive them.
     ...(manager ? {
       taxNumber: c.tax_number || '',
       commercialRegistration: c.commercial_registration || '',
     } : {}),
-    subscription: sub ? {
-      plan: sub.plan, status: sub.status, currentPeriodEnd: sub.current_period_end,
-    } : null,
+    subscription: subscriptionInfo(c.id),
   };
 }
 function publicMovement(m) {
   return {
     id: m.id, companyId: m.company_id, employeeId: m.employee_id,
     employeeName: m.employee_name !== undefined ? m.employee_name : undefined,
+    employeeAvatarDataUrl: m.employee_avatar || null,
     type: m.type, amount: round2(m.amount), description: m.description,
-    project: m.project, supplier: m.supplier, paymentMethod: m.payment_method,
+    project: m.project,
+    supplier: m.supplier, paymentMethod: m.payment_method,
     paymentSource: m.payment_source || 'custody',
     custodyAmount: round2(m.custody_amount != null ? m.custody_amount : m.amount),
     personalAmount: round2(m.personal_amount || 0),
     invoiceNumber: m.invoice_number, hasAttachment: !!m.attachment_data,
+    // Expense approval: new expenses start 'pending' (already deducted from
+    // the balance); the manager's decision makes them 'approved' (balance
+    // unchanged) or 'rejected' (effect removed from every balance/total,
+    // movement kept visible). Custody/return/old movements are 'approved'.
+    // `status` is an alias of approvalStatus for clients that read either.
+    approvalStatus: m.approval_status || 'approved',
+    status: m.approval_status || 'approved',
+    approvalDecidedBy: m.approval_decided_by != null ? m.approval_decided_by : null,
+    approvalDecidedAt: m.approval_decided_at || null,
+    approvalNote: m.approval_note || '',
     // Running custody balance right after this movement (full amount counts,
     // may be negative); present on list queries, absent on single inserts.
     ...(m.balance_after !== undefined && m.balance_after !== null
@@ -313,13 +557,22 @@ function publicMovement(m) {
 // -200). The payment-source split (custody part / personal part) is
 // DOCUMENTATION on the movement/invoice only, so it can be seen later who
 // paid what; it does NOT change the balance calculation.
+// A REJECTED expense counts nowhere in money totals: rejecting returns its
+// full effect to the balance automatically, with no fake cash movement and
+// no deleted history. Pending and approved expenses both count in full
+// (a pending expense is already deducted while it awaits the decision).
+const NOT_REJECTED = "COALESCE(approval_status, 'approved') <> 'rejected'";
 function totalsFor(where, params) {
   const row = db.prepare(`
     SELECT
       COALESCE(SUM(CASE WHEN type='custody' THEN amount ELSE 0 END),0) AS custody,
-      COALESCE(SUM(CASE WHEN type='expense' THEN amount ELSE 0 END),0) AS expenses,
-      COALESCE(SUM(CASE WHEN type='expense' THEN custody_amount ELSE 0 END),0) AS custody_expenses,
-      COALESCE(SUM(CASE WHEN type='expense' THEN personal_amount ELSE 0 END),0) AS personal_expenses,
+      COALESCE(SUM(CASE WHEN type='expense' AND ${NOT_REJECTED} THEN amount ELSE 0 END),0) AS expenses,
+      COALESCE(SUM(CASE WHEN type='expense' AND approval_status='approved' THEN amount ELSE 0 END),0) AS approved_expenses,
+      COALESCE(SUM(CASE WHEN type='expense' AND approval_status='pending' THEN amount ELSE 0 END),0) AS pending_expenses,
+      COALESCE(SUM(CASE WHEN type='expense' AND approval_status='rejected' THEN amount ELSE 0 END),0) AS rejected_expenses,
+      COALESCE(SUM(CASE WHEN type='expense' AND approval_status='pending' THEN 1 ELSE 0 END),0) AS pending_count,
+      COALESCE(SUM(CASE WHEN type='expense' AND ${NOT_REJECTED} THEN custody_amount ELSE 0 END),0) AS custody_expenses,
+      COALESCE(SUM(CASE WHEN type='expense' AND ${NOT_REJECTED} THEN personal_amount ELSE 0 END),0) AS personal_expenses,
       COALESCE(SUM(CASE WHEN type='return'  THEN amount ELSE 0 END),0) AS returns
     FROM movements WHERE ${where}`).get(...params);
   const custody = round2(row.custody), expenses = round2(row.expenses), returns = round2(row.returns);
@@ -327,6 +580,10 @@ function totalsFor(where, params) {
   const personalExpenses = round2(row.personal_expenses);
   return {
     custody, expenses, custodyExpenses, personalExpenses,
+    approvedExpenses: round2(row.approved_expenses),
+    pendingExpenses: round2(row.pending_expenses),
+    rejectedExpenses: round2(row.rejected_expenses),
+    pendingApprovalCount: row.pending_count,
     personalDue: personalExpenses, returns,
     balance: round2(custody - expenses - returns),
   };
@@ -337,17 +594,17 @@ const employeeBalance = (employeeId) => employeeTotals(employeeId).balance;
 function insertMovement({ companyId, employeeId, type, amount, description = '', project = '',
   supplier = '', paymentMethod = '', paymentSource = 'custody',
   custodyAmount = null, personalAmount = null,
-  invoiceNumber = '', attachmentData = null, createdBy }) {
+  invoiceNumber = '', attachmentData = null, approvalStatus = 'approved', createdBy }) {
   if (custodyAmount === null) custodyAmount = amount;
   if (personalAmount === null) personalAmount = 0;
   const info = db.prepare(`
     INSERT INTO movements (company_id, employee_id, type, amount, description, project,
       supplier, payment_method, payment_source, custody_amount, personal_amount,
-      invoice_number, attachment_data, created_by, created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      invoice_number, attachment_data, approval_status, created_by, created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     .run(companyId, employeeId, type, amount, description, project, supplier,
       paymentMethod, paymentSource, custodyAmount, personalAmount,
-      invoiceNumber, attachmentData, createdBy, nowIso());
+      invoiceNumber, attachmentData, approvalStatus, createdBy, nowIso());
   return db.prepare('SELECT * FROM movements WHERE id = ?').get(Number(info.lastInsertRowid));
 }
 function movementsQuery(where, params, limit = 1000) {
@@ -356,8 +613,11 @@ function movementsQuery(where, params, limit = 1000) {
   // expenses, a report period — still show the true running balance.
   return db.prepare(`
     SELECT * FROM (
-      SELECT m.*, u.name AS employee_name,
-        SUM(CASE WHEN m.type = 'custody' THEN m.amount ELSE -m.amount END)
+      SELECT m.*, u.name AS employee_name, u.avatar_data AS employee_avatar,
+        SUM(CASE WHEN m.type = 'custody' THEN m.amount
+                 WHEN m.type = 'expense'
+                  AND COALESCE(m.approval_status, 'approved') = 'rejected' THEN 0
+                 ELSE -m.amount END)
           OVER (PARTITION BY m.employee_id
                 ORDER BY m.created_at ASC, m.id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS balance_after
@@ -377,15 +637,334 @@ function employeeSummary(emp) {
   const t = employeeTotals(emp.id);
   const last = db.prepare(
     'SELECT MAX(created_at) AS at FROM movements WHERE employee_id = ?').get(emp.id);
+  const period = currentPeriod(emp.id);
   return {
     id: emp.id, name: emp.name, email: emp.email, department: emp.department,
+    avatarDataUrl: emp.avatar_data || null,
     active: !!emp.active, mustChangePassword: !!emp.must_change_password,
     balance: t.balance, custodyTotal: t.custody, expenseTotal: t.expenses,
     custodyExpenseTotal: t.custodyExpenses, personalExpenseTotal: t.personalExpenses,
     personalDue: t.personalDue,
+    pendingExpenseTotal: t.pendingExpenses,
+    pendingApprovalCount: t.pendingApprovalCount,
+    rejectedExpenseTotal: t.rejectedExpenses,
     returnTotal: t.returns, lastMovementAt: last.at || null,
+    currentPeriod: period,
+    lastSettlementAt: period.lastSettlementAt,
   };
 }
+
+// ---------------------------------------------------------------- notifications
+function publicNotification(n) {
+  return {
+    id: n.id, type: n.type, title: n.title, body: n.body,
+    movementId: n.movement_id != null ? n.movement_id : null,
+    employeeId: n.employee_id != null ? n.employee_id : null,
+    createdAt: n.created_at, readAt: n.read_at || null, isRead: !!n.read_at,
+  };
+}
+function notifyUsers(recipientIds, { companyId, type, title, body, movementId = null, employeeId = null }) {
+  const stmt = db.prepare(`
+    INSERT INTO notifications (company_id, recipient_user_id, type, title, body,
+      movement_id, employee_id, created_at) VALUES (?,?,?,?,?,?,?,?)`);
+  for (const recipientId of recipientIds) {
+    stmt.run(companyId, recipientId, type, title, body, movementId, employeeId, nowIso());
+  }
+}
+function notifyManagers(companyId, payload) {
+  const managers = db.prepare(
+    "SELECT id FROM users WHERE company_id = ? AND role = 'manager' AND active = 1")
+    .all(companyId).map((r) => r.id);
+  notifyUsers(managers, { companyId, ...payload });
+}
+const amountText = (companyId, amount) => `${round2(amount)} ${companyCurrency(companyId)}`;
+
+// ---------------------------------------------------------------- settlements / periods
+function publicSettlement(s) {
+  return {
+    id: s.id, companyId: s.company_id, employeeId: s.employee_id,
+    periodStartAt: s.period_start_at || null, settledAt: s.settled_at,
+    fromMovementId: s.from_movement_id, toMovementId: s.to_movement_id,
+    openingBalance: round2(s.opening_balance),
+    receivedTotal: round2(s.received_total),
+    expenseTotal: round2(s.expense_total),
+    returnTotal: round2(s.return_total),
+    closingBalance: round2(s.closing_balance),
+    carriedBalance: round2(s.carried_balance),
+    note: s.note || '', createdBy: s.created_by,
+  };
+}
+function lastSettlement(employeeId) {
+  return db.prepare(
+    'SELECT * FROM settlements WHERE employee_id = ? ORDER BY id DESC LIMIT 1')
+    .get(employeeId) || null;
+}
+function settlementsFor(where, params, limit = 200) {
+  return db.prepare(
+    `SELECT * FROM settlements WHERE ${where} ORDER BY settled_at DESC, id DESC LIMIT ?`)
+    .all(...params, limit).map(publicSettlement);
+}
+// The current (open) period: movements after the last settlement's cutoff,
+// opened by the carried balance that settlement recorded explicitly.
+// Overall balance is unchanged by settling: carried + new movements equals
+// the all-history balance, because no cash movement is invented.
+function currentPeriod(employeeId) {
+  const last = lastSettlement(employeeId);
+  const cutoff = last ? last.to_movement_id : 0;
+  const openingBalance = last ? round2(last.carried_balance) : 0;
+  const t = totalsFor('employee_id = ? AND id > ?', [employeeId, cutoff]);
+  const first = db.prepare(
+    'SELECT MIN(created_at) AS at FROM movements WHERE employee_id = ? AND id > ?')
+    .get(employeeId, cutoff);
+  return {
+    openingBalance,
+    custody: t.custody, expenses: t.expenses, returns: t.returns,
+    custodyExpenses: t.custodyExpenses, personalExpenses: t.personalExpenses,
+    personalDue: t.personalDue,
+    pendingExpenses: t.pendingExpenses, rejectedExpenses: t.rejectedExpenses,
+    pendingApprovalCount: t.pendingApprovalCount,
+    balance: round2(openingBalance + t.balance),
+    startedAt: last ? last.settled_at : (first.at || null),
+    lastSettlementId: last ? last.id : null,
+    lastSettlementAt: last ? last.settled_at : null,
+  };
+}
+
+// ---------------------------------------------------------------- alerts
+// Effective low-balance threshold: the user's own preference wins, then the
+// company setting (manager), then 0. Alert fires when balance <= threshold.
+function effectiveThreshold(user) {
+  if (user.low_balance_threshold != null) return round2(user.low_balance_threshold);
+  const company = db.prepare('SELECT low_balance_threshold FROM companies WHERE id = ?')
+    .get(user.company_id);
+  if (company && company.low_balance_threshold != null) {
+    return round2(company.low_balance_threshold);
+  }
+  return 0;
+}
+function validThreshold(value) {
+  if (value === null || value === '') return null; // clear the setting
+  const n = typeof value === 'string' ? Number(value) : value;
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > 1e12) {
+    throw bad('حد الرصيد المنخفض يجب أن يكون رقماً لا يقل عن صفر، أو null لإلغائه');
+  }
+  return round2(n);
+}
+function employeeAlerts(emp, threshold) {
+  const alerts = [];
+  const balance = employeeBalance(emp.id);
+  if (balance <= threshold) {
+    alerts.push({
+      type: 'low_balance', severity: balance < 0 ? 'critical' : 'warning',
+      title: 'رصيد عهدة منخفض',
+      message: `رصيد عهدة ${emp.name} الآن ${balance} وهو عند حد التنبيه ${threshold} أو أقل`,
+      employeeId: emp.id, employeeName: emp.name, balance, threshold,
+    });
+  }
+  // Expense with no document at all (no attachment and no invoice number)
+  // older than 7 days.
+  const cutoff = new Date(Date.now() - MISSING_ATTACHMENT_DAYS * 86400e3).toISOString();
+  const missing = db.prepare(`
+    SELECT * FROM movements
+    WHERE employee_id = ? AND type = 'expense'
+      AND COALESCE(approval_status, 'approved') <> 'rejected'
+      AND attachment_data IS NULL
+      AND invoice_number = '' AND created_at < ?
+    ORDER BY created_at ASC LIMIT 50`).all(emp.id, cutoff);
+  for (const m of missing) {
+    alerts.push({
+      type: 'missing_attachment', severity: 'warning',
+      title: 'مصروف بلا مستند',
+      message: `مصروف ${round2(m.amount)}${m.supplier ? ` لدى ${m.supplier}` : ''} منذ أكثر من ${MISSING_ATTACHMENT_DAYS} أيام بلا مرفق ولا رقم فاتورة`,
+      employeeId: emp.id, employeeName: emp.name, movementId: m.id,
+      amount: round2(m.amount), createdAt: m.created_at,
+      ageDays: Math.floor((Date.now() - Date.parse(m.created_at)) / 86400e3),
+    });
+  }
+  // Current period open 30+ days, custody was received in it, and money is
+  // still outstanding (balance != 0) without a settlement closing it.
+  const period = currentPeriod(emp.id);
+  if (period.startedAt && period.custody > 0 && period.balance !== 0) {
+    const ageDays = Math.floor((Date.now() - Date.parse(period.startedAt)) / 86400e3);
+    if (ageDays >= STALE_CUSTODY_DAYS) {
+      alerts.push({
+        type: 'stale_unsettled_custody', severity: 'warning',
+        title: 'عهدة غير مسوّاة منذ فترة طويلة',
+        message: `عهدة ${emp.name} مفتوحة منذ ${ageDays} يوماً دون تسوية، والمتبقي ${period.balance}`,
+        employeeId: emp.id, employeeName: emp.name, balance: period.balance,
+        since: period.startedAt, ageDays,
+      });
+    }
+  }
+  return alerts;
+}
+function subscriptionAlerts(companyId) {
+  const sub = subscriptionInfo(companyId);
+  const alerts = [];
+  if (sub.accessLevel === 'read_only') {
+    alerts.push({
+      type: 'subscription_read_only', severity: 'critical',
+      title: 'الاشتراك منتهٍ — وضع الاطلاع فقط',
+      message: 'بيانات الشركة محفوظة ويمكن الاطلاع على التقارير وتصديرها، لكن إضافة حركات أو موظفين متوقفة حتى التجديد',
+      effectiveStatus: sub.effectiveStatus, currentPeriodEnd: sub.currentPeriodEnd,
+    });
+  } else if (sub.inGracePeriod) {
+    alerts.push({
+      type: 'subscription_grace_period', severity: 'warning',
+      title: sub.isTrial ? 'انتهت التجربة — فترة سماح' : 'انتهت فترة الاشتراك — فترة سماح',
+      message: `العمل مستمر بكامل الصلاحيات خلال فترة السماح حتى ${sub.graceEndsAt}، وبعدها يصبح الحساب للاطلاع فقط حتى التجديد`,
+      effectiveStatus: sub.effectiveStatus, graceEndsAt: sub.graceEndsAt,
+    });
+  } else if (sub.daysRemaining !== null && sub.daysRemaining <= 3) {
+    alerts.push({
+      type: 'subscription_expiring_soon', severity: 'warning',
+      title: sub.isTrial ? 'التجربة تنتهي قريباً' : 'الاشتراك ينتهي قريباً',
+      message: `متبقي ${sub.daysRemaining} يوم على انتهاء ${sub.isTrial ? 'التجربة' : 'الاشتراك'}، تليها فترة سماح ${SUBSCRIPTION_GRACE_DAYS} أيام بكامل الصلاحيات`,
+      effectiveStatus: sub.effectiveStatus, daysRemaining: sub.daysRemaining,
+      currentPeriodEnd: sub.currentPeriodEnd,
+    });
+  }
+  return alerts;
+}
+
+// ---------------------------------------------------------------- expense warnings
+// Non-blocking warnings computed BEFORE inserting an expense; the expense
+// is always saved as 'pending' approval and deducted immediately.
+// Rejected expenses are ignored as history here: a rejected purchase does
+// not make its re-submission a "duplicate", nor skew the average.
+function expenseWarnings(employeeId, { amount, supplier, invoiceNumber }) {
+  const warnings = [];
+  const since = new Date(Date.now() - DUPLICATE_WINDOW_DAYS * 86400e3).toISOString();
+  if (supplier) {
+    const dup = db.prepare(`
+      SELECT * FROM movements
+      WHERE employee_id = ? AND type = 'expense'
+        AND COALESCE(approval_status, 'approved') <> 'rejected'
+        AND ABS(amount - ?) < 0.005
+        AND LOWER(TRIM(supplier)) = LOWER(TRIM(?)) AND created_at >= ?
+      ORDER BY created_at DESC LIMIT 1`).get(employeeId, amount, supplier, since);
+    if (dup) {
+      warnings.push({
+        type: 'possible_duplicate',
+        message: `يوجد مصروف سابق بنفس المبلغ ${amount} لدى نفس المورد «${supplier}» خلال آخر ${DUPLICATE_WINDOW_DAYS} أيام — تأكد أنه ليس تكراراً`,
+        movementId: dup.id, amount, supplier, createdAt: dup.created_at,
+      });
+    }
+  }
+  if (invoiceNumber) {
+    const dupInv = db.prepare(`
+      SELECT * FROM movements
+      WHERE employee_id = ? AND type = 'expense'
+        AND COALESCE(approval_status, 'approved') <> 'rejected'
+        AND invoice_number = ?
+      ORDER BY created_at DESC LIMIT 1`).get(employeeId, invoiceNumber);
+    if (dupInv) {
+      warnings.push({
+        type: 'duplicate_invoice',
+        message: `رقم الفاتورة «${invoiceNumber}» مسجّل من قبل في مصروف سابق — تأكد أنه ليس تكراراً`,
+        movementId: dupInv.id, invoiceNumber, createdAt: dupInv.created_at,
+      });
+    }
+  }
+  const stats = db.prepare(`
+    SELECT COUNT(*) AS n, AVG(amount) AS avg FROM movements
+    WHERE employee_id = ? AND type = 'expense'
+      AND COALESCE(approval_status, 'approved') <> 'rejected'`).get(employeeId);
+  if (stats.n >= 3 && stats.avg > 0 && amount > 3 * stats.avg) {
+    warnings.push({
+      type: 'unusual_amount',
+      message: `مبلغ ${amount} أكبر بكثير من متوسط مصروفاتك (${round2(stats.avg)}) — تم الحفظ، تأكد من المبلغ`,
+      amount, averageAmount: round2(stats.avg),
+      ratio: round2(amount / stats.avg), sampleCount: stats.n,
+    });
+  }
+  return warnings;
+}
+
+// ---------------------------------------------------------------- accounting export
+// Double-entry rows per movement; debits always equal credits per entry.
+// The payment-source split is honoured here as documentation: the personal
+// part of an expense is credited to employee payables, not to custody.
+function accountingEntries(movements) {
+  const rows = [];
+  let rejectedExcludedCount = 0;
+  let rejectedExcludedAmount = 0;
+  for (const m of movements) {
+    // A rejected expense posts nothing to accounting (its effect was
+    // returned to the balance); it stays visible in the standard report.
+    // Pending expenses DO post, matching the balance they already reduced,
+    // and carry approvalStatus so the accountant can see they await a decision.
+    if (m.type === 'expense' && m.approvalStatus === 'rejected') {
+      rejectedExcludedCount += 1;
+      rejectedExcludedAmount = round2(rejectedExcludedAmount + m.amount);
+      continue;
+    }
+    const base = {
+      entryId: m.id, movementId: m.id, date: m.createdAt, type: m.type,
+      employeeId: m.employeeId, employeeName: m.employeeName || '',
+      description: m.description, project: m.project,
+      supplier: m.supplier, invoiceNumber: m.invoiceNumber,
+      approvalStatus: m.approvalStatus,
+    };
+    const custodyAccount = `عهد الموظفين — ${m.employeeName || m.employeeId}`;
+    if (m.type === 'custody') {
+      rows.push({ ...base, account: custodyAccount, debit: m.amount, credit: 0 });
+      rows.push({ ...base, account: 'الصندوق / البنك', debit: 0, credit: m.amount });
+    } else if (m.type === 'return') {
+      rows.push({ ...base, account: 'الصندوق / البنك', debit: m.amount, credit: 0 });
+      rows.push({ ...base, account: custodyAccount, debit: 0, credit: m.amount });
+    } else { // expense
+      const expenseAccount = 'مصروفات تشغيلية';
+      rows.push({ ...base, account: expenseAccount, debit: m.amount, credit: 0 });
+      if (m.custodyAmount > 0) {
+        rows.push({ ...base, account: custodyAccount, debit: 0, credit: m.custodyAmount });
+      }
+      if (m.personalAmount > 0) {
+        rows.push({
+          ...base, account: `مستحقات موظفين — ${m.employeeName || m.employeeId}`,
+          debit: 0, credit: m.personalAmount,
+        });
+      }
+    }
+  }
+  const debit = round2(rows.reduce((s, r) => s + r.debit, 0));
+  const credit = round2(rows.reduce((s, r) => s + r.credit, 0));
+  return {
+    entries: rows,
+    totals: { debit, credit, balanced: debit === credit },
+    rejectedExcluded: { count: rejectedExcludedCount, amount: rejectedExcludedAmount },
+  };
+}
+
+// Shared from/to parsing: a bare YYYY-MM-DD `to` is inclusive of that day.
+function dateRangeClauses(query, prefix = 'm.') {
+  const clauses = [];
+  const params = [];
+  const from = query.get('from');
+  const to = query.get('to');
+  if (from) {
+    const fromIso = /^\d{4}-\d{2}-\d{2}$/.test(from) ? `${from}T00:00:00.000Z` : from;
+    if (Number.isNaN(Date.parse(fromIso))) throw bad('تاريخ البداية غير صحيح');
+    clauses.push(`${prefix}created_at >= ?`);
+    params.push(new Date(fromIso).toISOString());
+  }
+  if (to) {
+    let toExclusive;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+      toExclusive = new Date(`${to}T00:00:00.000Z`);
+      toExclusive.setUTCDate(toExclusive.getUTCDate() + 1);
+    } else {
+      toExclusive = new Date(to);
+      if (Number.isNaN(toExclusive.getTime())) throw bad('تاريخ النهاية غير صحيح');
+      toExclusive = new Date(toExclusive.getTime() + 1);
+    }
+    if (Number.isNaN(toExclusive.getTime())) throw bad('تاريخ النهاية غير صحيح');
+    clauses.push(`${prefix}created_at < ?`);
+    params.push(toExclusive.toISOString());
+  }
+  return { clauses, params };
+}
+const escapeLike = (s) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
 
 // ---------------------------------------------------------------- http core
 function sendJson(res, status, obj) {
@@ -436,6 +1015,17 @@ function authenticate(req) {
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(session.user_id);
   if (!user) throw unauthorized();
   if (!user.active) throw forbidden('الحساب معطّل، تواصل مع المدير المالي');
+  // Sliding renewal: an active session never dies from mere idleness
+  // between uses — once less than half its life remains, any authenticated
+  // request extends it to a full SESSION_DAYS from now. Sessions are only
+  // ever removed by logout, password reset, account disabling, or expiry
+  // after SESSION_DAYS without a single request. Nothing here wipes data.
+  const remainingMs = new Date(session.expires_at).getTime() - Date.now();
+  if (remainingMs < (SESSION_DAYS * 86400e3) / 2) {
+    session.expires_at = new Date(Date.now() + SESSION_DAYS * 86400e3).toISOString();
+    db.prepare('UPDATE sessions SET expires_at = ? WHERE id = ?')
+      .run(session.expires_at, session.id);
+  }
   return { user, session };
 }
 function requireManager(user) {
@@ -493,8 +1083,8 @@ function route(method, pattern, handler, { auth = true } = {}) {
   routes.push({ method, regex, keys, handler, auth });
 }
 
-route('GET', '/api/health', () => ({ ok: true, app: 'Ohda' }), { auth: false });
-route('GET', '/', () => ({ ok: true, app: 'Ohda' }), { auth: false });
+route('GET', '/api/health', () => ({ ok: true, app: 'Ohda', version: SERVER_VERSION }), { auth: false });
+route('GET', '/', () => ({ ok: true, app: 'Ohda', version: SERVER_VERSION }), { auth: false });
 
 route('POST', '/api/auth/setup-manager', ({ body }) => {
   const companyName = reqString(body, 'companyName', 'اسم الشركة');
@@ -530,21 +1120,29 @@ route('POST', '/api/auth/setup-manager', ({ body }) => {
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
   const company = db.prepare('SELECT * FROM companies WHERE id = ?').get(user.company_id);
+  const session = createSession(user.id);
   return {
     status: 201,
-    data: { token: createSession(user.id), user: publicUser(user), company: publicCompany(company, { manager: true }) },
+    data: {
+      token: session.token, sessionExpiresAt: session.expiresAt,
+      user: publicUser(user), company: publicCompany(company, { manager: true }),
+    },
   };
 }, { auth: false });
 
-route('POST', '/api/auth/login', ({ body }) => {
+route('POST', '/api/auth/login', ({ body, ip }) => {
   const email = validEmail(body);
   if (typeof body.password !== 'string' || !body.password) throw bad('كلمة المرور مطلوبة');
+  checkLoginThrottle(email, ip);
   const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
   if (!user || !verifyPassword(body.password, user.password_hash)) {
+    recordLoginFailure(email, ip);
     throw unauthorized('البريد أو كلمة المرور غير صحيحة');
   }
+  clearLoginFailures(email, ip);
   if (!user.active) throw forbidden('الحساب معطّل، تواصل مع المدير المالي');
-  return { token: createSession(user.id), user: publicUser(user) };
+  const session = createSession(user.id);
+  return { token: session.token, sessionExpiresAt: session.expiresAt, user: publicUser(user) };
 }, { auth: false });
 
 route('POST', '/api/auth/change-password', ({ body, user }) => {
@@ -569,6 +1167,25 @@ route('GET', '/api/me', ({ user }) => {
   return { user: publicUser(user), company: publicCompany(company, { manager: user.role === 'manager' }) };
 });
 
+// Profile photo: each account manages only its own photo. The photo is
+// returned only inside the owner's company (own profile, the manager's
+// employee list/page, latest expenses and movement details of that
+// company) — there is no endpoint to fetch another company's user, so
+// photos never leak across companies.
+route('PUT', '/api/me/avatar', ({ body, user }) => {
+  const avatar = validAvatar(body.avatarDataUrl ?? body.avatar_data_url);
+  if (!avatar) throw bad('اختر صورة شخصية أولاً');
+  db.prepare('UPDATE users SET avatar_data = ? WHERE id = ?').run(avatar, user.id);
+  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+  return { ok: true, user: publicUser(fresh) };
+});
+
+route('DELETE', '/api/me/avatar', ({ user }) => {
+  db.prepare('UPDATE users SET avatar_data = NULL WHERE id = ?').run(user.id);
+  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+  return { ok: true, user: publicUser(fresh) };
+});
+
 route('PATCH', '/api/me/preferences', ({ body, user }) => {
   const language = body.language !== undefined
     ? optString(body, 'language', { max: 10 }) : user.language;
@@ -586,8 +1203,13 @@ route('PATCH', '/api/me/preferences', ({ body, user }) => {
     if (!['light', 'dark', 'auto'].includes(theme)) throw bad('المظهر يجب أن يكون light أو dark أو auto');
   }
   if (!language) throw bad('اللغة لا يمكن أن تكون فارغة');
-  db.prepare('UPDATE users SET language = ?, currency = ?, theme = ? WHERE id = ?')
-    .run(language, currency, theme, user.id);
+  // Personal low-balance alert threshold (null clears it; the company
+  // setting then applies). Every user may set their own preference.
+  const threshold = body.lowBalanceThreshold !== undefined
+    ? validThreshold(body.lowBalanceThreshold) : user.low_balance_threshold;
+  db.prepare(
+    'UPDATE users SET language = ?, currency = ?, theme = ?, low_balance_threshold = ? WHERE id = ?')
+    .run(language, currency, theme, threshold, user.id);
   return { user: publicUser(db.prepare('SELECT * FROM users WHERE id = ?').get(user.id)) };
 });
 
@@ -599,12 +1221,33 @@ route('GET', '/api/manager/dashboard', ({ user }) => {
     "SELECT * FROM users WHERE company_id = ? AND role = 'employee' ORDER BY name")
     .all(user.company_id);
   const t = totalsFor('company_id = ?', [user.company_id]);
+  const threshold = effectiveThreshold(user);
+  const unread = db.prepare(
+    'SELECT COUNT(*) AS n FROM notifications WHERE recipient_user_id = ? AND read_at IS NULL')
+    .get(user.id).n;
   return {
     company: publicCompany(company, { manager: true }),
     totals: { ...t, employees: employees.length },
     employees: employees.map(employeeSummary),
     latestExpenses: movementsQuery("m.company_id = ? AND m.type = 'expense'",
       [user.company_id], 50),
+    // Expenses awaiting this manager's decision (already deducted from
+    // balances), oldest decision queue first in the UI by createdAt.
+    pendingApprovals: movementsQuery(
+      "m.company_id = ? AND m.type = 'expense' AND m.approval_status = 'pending'",
+      [user.company_id], 200),
+    alerts: [
+      ...subscriptionAlerts(user.company_id),
+      ...employees.flatMap((emp) => employeeAlerts(emp, threshold)),
+    ],
+    settings: {
+      lowBalanceThreshold: user.low_balance_threshold != null
+        ? round2(user.low_balance_threshold) : null,
+      companyLowBalanceThreshold: company.low_balance_threshold != null
+        ? round2(company.low_balance_threshold) : null,
+      effectiveLowBalanceThreshold: threshold,
+    },
+    unreadNotifications: unread,
   };
 });
 
@@ -623,15 +1266,21 @@ route('PATCH', '/api/manager/company', ({ body, user }) => {
   if (body.commercialRegistration !== undefined) {
     commercialRegistration = validCommercialRegistration(body.commercialRegistration, { optional: true });
   }
+  // Company-wide low-balance alert threshold, manager only (null clears).
+  const threshold = body.lowBalanceThreshold !== undefined
+    ? validThreshold(body.lowBalanceThreshold) : company.low_balance_threshold;
   db.prepare(
-    'UPDATE companies SET name = ?, currency = ?, tax_number = ?, commercial_registration = ? WHERE id = ?')
-    .run(name, currency, taxNumber, commercialRegistration, user.company_id);
+    `UPDATE companies SET name = ?, currency = ?, tax_number = ?,
+       commercial_registration = ?, low_balance_threshold = ? WHERE id = ?`)
+    .run(name, currency, taxNumber, commercialRegistration, threshold, user.company_id);
   const fresh = db.prepare('SELECT * FROM companies WHERE id = ?').get(user.company_id);
   return { company: publicCompany(fresh, { manager: true }) };
 });
 
 route('POST', '/api/manager/employees', ({ body, user }) => {
   requireManager(user);
+  requireWritableSubscription(user.company_id);
+  requireEmployeeSlot(user.company_id);
   const name = reqString(body, 'name', 'اسم الموظف');
   const email = validEmail(body);
   const department = optString(body, 'department');
@@ -658,9 +1307,14 @@ route('POST', '/api/manager/employees', ({ body, user }) => {
         user.language, companyCurrency(user.company_id), user.theme, nowIso());
     employee = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(info.lastInsertRowid));
     if (firstCustody !== null) {
-      insertMovement({
+      const movement = insertMovement({
         companyId: user.company_id, employeeId: employee.id, type: 'custody',
         amount: firstCustody, description: firstDesc, createdBy: user.id,
+      });
+      notifyUsers([employee.id], {
+        companyId: user.company_id, type: 'custody_added', title: 'عهدة جديدة',
+        body: `أضاف المدير المالي عهدة ${amountText(user.company_id, firstCustody)} — ${firstDesc}`,
+        movementId: movement.id, employeeId: employee.id,
       });
     }
     db.exec('COMMIT');
@@ -673,15 +1327,26 @@ route('POST', '/api/manager/employees', ({ body, user }) => {
 
 route('POST', '/api/manager/custody', ({ body, user }) => {
   requireManager(user);
+  requireWritableSubscription(user.company_id);
   const employeeId = Number(body.employeeId);
   if (!Number.isInteger(employeeId)) throw bad('معرّف الموظف مطلوب');
   const employee = getCompanyEmployee(user.company_id, employeeId);
   const amount = validAmount(body.amount);
   const description = optString(body, 'description', { fallback: 'عهدة' }) || 'عهدة';
-  const movement = insertMovement({
-    companyId: user.company_id, employeeId: employee.id, type: 'custody',
-    amount, description, createdBy: user.id,
-  });
+  let movement;
+  db.exec('BEGIN');
+  try {
+    movement = insertMovement({
+      companyId: user.company_id, employeeId: employee.id, type: 'custody',
+      amount, description, createdBy: user.id,
+    });
+    notifyUsers([employee.id], {
+      companyId: user.company_id, type: 'custody_added', title: 'عهدة جديدة',
+      body: `أضاف المدير المالي عهدة ${amountText(user.company_id, amount)} — ${description}`,
+      movementId: movement.id, employeeId: employee.id,
+    });
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
   return {
     status: 201,
     data: { movement: publicMovement(movement), balance: employeeBalance(employee.id) },
@@ -694,7 +1359,216 @@ route('GET', '/api/manager/employees/:id', ({ params, user }) => {
   return {
     employee: { ...publicUser(employee), ...employeeSummary(employee) },
     movements: movementsQuery('m.employee_id = ?', [employee.id]),
+    settlements: settlementsFor('employee_id = ?', [employee.id]),
+    currentPeriod: currentPeriod(employee.id),
+    alerts: employeeAlerts(employee, effectiveThreshold(user)),
   };
+});
+
+// Settle / close an employee's custody period. Accounting design:
+// a settlement is a SNAPSHOT report of the period since the previous
+// settlement (received / expenses / returns / remaining), cut off at the
+// latest movement id. It creates NO cash movement and deletes NOTHING.
+// The remaining balance is carried forward explicitly: the new period
+// opens with openingBalance = carriedBalance (positive = still holding
+// company money, negative = spent beyond custody), so the employee's
+// overall balance is identical before and after settling. Movements
+// inside a closed period can no longer be deleted (see DELETE route).
+route('POST', '/api/manager/employees/:id/settle', ({ body, params, user }) => {
+  requireManager(user);
+  requireWritableSubscription(user.company_id);
+  const employee = getCompanyEmployee(user.company_id, Number(params.id));
+  const note = optString(body, 'note', { max: 500 });
+  const last = lastSettlement(employee.id);
+  const cutoff = last ? last.to_movement_id : 0;
+  const periodMovements = db.prepare(
+    'SELECT COUNT(*) AS n, MAX(id) AS max_id, MIN(created_at) AS first_at ' +
+    'FROM movements WHERE employee_id = ? AND id > ?').get(employee.id, cutoff);
+  if (!periodMovements.n) {
+    throw new ApiError(409, 'لا توجد حركات جديدة منذ آخر تسوية لتسويتها', 'nothing_to_settle');
+  }
+  // A period cannot close over undecided expenses: the snapshot would be
+  // falsified by a later rejection. Decide them first, then settle.
+  // (Rejected expenses in the period are fine — totalsFor excludes them.)
+  const pendingInPeriod = db.prepare(
+    `SELECT COUNT(*) AS n FROM movements
+     WHERE employee_id = ? AND id > ? AND type = 'expense'
+       AND approval_status = 'pending'`).get(employee.id, cutoff);
+  if (pendingInPeriod.n > 0) {
+    throw new ApiError(409,
+      `توجد ${pendingInPeriod.n} مصروفات بانتظار اعتمادك لهذا الموظف — اعتمدها أو ارفضها أولاً ثم سوِّ العهدة`,
+      'pending_approvals_exist');
+  }
+  const openingBalance = last ? round2(last.carried_balance) : 0;
+  const t = totalsFor('employee_id = ? AND id > ?', [employee.id, cutoff]);
+  const closingBalance = round2(openingBalance + t.balance);
+  const settledAt = nowIso();
+  let settlement;
+  db.exec('BEGIN');
+  try {
+    const info = db.prepare(`
+      INSERT INTO settlements (company_id, employee_id, period_start_at, settled_at,
+        from_movement_id, to_movement_id, opening_balance, received_total,
+        expense_total, return_total, closing_balance, carried_balance, note, created_by)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(user.company_id, employee.id,
+        last ? last.settled_at : periodMovements.first_at, settledAt,
+        cutoff, periodMovements.max_id, openingBalance, t.custody, t.expenses,
+        t.returns, closingBalance, closingBalance, note, user.id);
+    settlement = db.prepare('SELECT * FROM settlements WHERE id = ?')
+      .get(Number(info.lastInsertRowid));
+    notifyUsers([employee.id], {
+      companyId: user.company_id, type: 'settlement_closed', title: 'تمت تسوية عهدتك',
+      body: `أقفل المدير المالي فترة عهدتك: مستلم ${amountText(user.company_id, t.custody)}، مصروف ${amountText(user.company_id, t.expenses)}، مرجع ${amountText(user.company_id, t.returns)}، والمرحّل للفترة الجديدة ${amountText(user.company_id, closingBalance)}`,
+      employeeId: employee.id,
+    });
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  return {
+    status: 201,
+    data: {
+      settlement: publicSettlement(settlement),
+      balance: employeeBalance(employee.id),
+      currentPeriod: currentPeriod(employee.id),
+    },
+  };
+});
+
+// Manager search: by PROJECT NAME only (the movement `project` field,
+// substring, case-insensitive for Latin), inside their own company only.
+// `q` is accepted as a deprecated alias for `project` so an older client
+// search box still searches project names; every other former filter
+// (supplier/category/type/employeeId/from/to) is ignored, never applied.
+// An empty project returns the company's movements (newest first, capped
+// by limit). Rejected expenses appear in the list with their status but
+// count nothing in totals; pending expenses count in full.
+route('GET', '/api/manager/search', ({ query, user }) => {
+  requireManager(user);
+  const project = (query.get('project') ?? query.get('q') ?? '').trim();
+  const clauses = ['m.company_id = ?'];
+  const params = [user.company_id];
+  if (project) {
+    clauses.push("m.project LIKE ? ESCAPE '\\'");
+    params.push(`%${escapeLike(project)}%`);
+  }
+  let limit = Number(query.get('limit') || 200);
+  if (!Number.isInteger(limit) || limit < 1) limit = 200;
+  limit = Math.min(limit, 1000);
+  const where = clauses.join(' AND ');
+  const movements = movementsQuery(where, params, limit);
+  const countRow = db.prepare(
+    `SELECT COUNT(*) AS n FROM movements m WHERE ${where}`).get(...params);
+  const t = totalsFor(where.replaceAll('m.', ''), params);
+  return {
+    movements, count: countRow.n, limit, project,
+    totals: {
+      custody: t.custody, expenses: t.expenses, returns: t.returns,
+      balance: t.balance,
+      pendingExpenses: t.pendingExpenses,
+      rejectedExpenses: t.rejectedExpenses,
+      pendingApprovalCount: t.pendingApprovalCount,
+    },
+  };
+});
+
+// ---- expense approval (manager decision)
+// POST /api/manager/movements/:id/approval  { decision: 'approved'|'rejected', note? }
+// (`approvalStatus` is accepted as an alias key for decision.)
+// Only a manager of the SAME company may decide (another company's
+// movement is 404, an employee is 403). Only a PENDING expense can be
+// decided: a second decision, or deciding custody/return, is 409 — a
+// decision is final and history is never deleted or rewritten.
+// Approving changes no balance (the pending expense was already deducted).
+// Rejecting flips the status and every derived balance/total/report then
+// excludes the expense, returning its full effect automatically — no fake
+// cash movement is created. The employee is notified either way.
+route('POST', '/api/manager/movements/:id/approval', ({ body, params, user }) => {
+  requireManager(user);
+  const decision = body.decision ?? body.approvalStatus ?? body.status;
+  if (!['approved', 'rejected'].includes(decision)) {
+    throw bad('قرار الاعتماد يجب أن يكون approved أو rejected');
+  }
+  const note = optString(body, 'note', { max: 500 });
+  const m = db.prepare('SELECT * FROM movements WHERE id = ? AND company_id = ?')
+    .get(Number(params.id), user.company_id);
+  if (!m) throw notFound('الحركة غير موجودة');
+  if (m.type !== 'expense') {
+    throw new ApiError(409, 'الاعتماد للمصروفات فقط', 'not_an_expense');
+  }
+  if ((m.approval_status || 'approved') !== 'pending') {
+    throw new ApiError(409,
+      m.approval_status === 'approved'
+        ? 'هذا المصروف معتمد من قبل ولا يمكن تغيير القرار'
+        : 'هذا المصروف مرفوض من قبل ولا يمكن تغيير القرار',
+      'approval_already_decided');
+  }
+  requireWritableSubscription(user.company_id);
+  const settled = db.prepare(
+    'SELECT MAX(to_movement_id) AS cutoff FROM settlements WHERE employee_id = ?')
+    .get(m.employee_id);
+  if (settled.cutoff && m.id <= settled.cutoff) {
+    throw new ApiError(409,
+      'هذه الحركة ضمن فترة عهدة مقفلة بالتسوية ولا يمكن تغيير اعتمادها',
+      'movement_settled');
+  }
+  const employee = db.prepare('SELECT * FROM users WHERE id = ?').get(m.employee_id);
+  let movement;
+  db.exec('BEGIN');
+  try {
+    // The pending guard in the UPDATE makes a double decision impossible
+    // even if two requests race.
+    const info = db.prepare(
+      `UPDATE movements
+       SET approval_status = ?, approval_decided_by = ?,
+           approval_decided_at = ?, approval_note = ?
+       WHERE id = ? AND approval_status = 'pending'`)
+      .run(decision, user.id, nowIso(), note, m.id);
+    if (Number(info.changes) !== 1) {
+      throw new ApiError(409, 'تم البت في هذا المصروف من قبل', 'approval_already_decided');
+    }
+    movement = db.prepare(
+      `SELECT m.*, u.name AS employee_name, u.avatar_data AS employee_avatar
+       FROM movements m JOIN users u ON u.id = m.employee_id WHERE m.id = ?`)
+      .get(m.id);
+    const balance = employeeBalance(m.employee_id);
+    notifyUsers([m.employee_id], {
+      companyId: user.company_id,
+      type: decision === 'approved' ? 'expense_approved' : 'expense_rejected',
+      title: decision === 'approved' ? 'تم اعتماد مصروفك' : 'تم رفض مصروفك',
+      body: decision === 'approved'
+        ? `اعتمد المدير المالي مصروفك ${amountText(user.company_id, m.amount)}${m.description ? ` — ${m.description}` : ''}، ورصيد عهدتك الآن ${amountText(user.company_id, balance)}`
+        : `رفض المدير المالي مصروفك ${amountText(user.company_id, m.amount)}${m.description ? ` — ${m.description}` : ''}${note ? `، السبب: ${note}` : ''}، وعاد أثره إلى رصيدك الذي أصبح ${amountText(user.company_id, balance)}`,
+      movementId: m.id, employeeId: m.employee_id,
+    });
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  const totals = employeeTotals(m.employee_id);
+  return {
+    movement: publicMovement(movement),
+    balance: totals.balance, totals,
+    employee: employee ? employeeSummary(employee) : null,
+  };
+});
+
+// Approval queue / decision history for the manager's own company.
+// GET /api/manager/approvals?status=pending|approved|rejected|all (default pending)
+route('GET', '/api/manager/approvals', ({ query, user }) => {
+  requireManager(user);
+  const status = (query.get('status') || 'pending').toLowerCase();
+  if (!['pending', 'approved', 'rejected', 'all'].includes(status)) {
+    throw bad('حالة الاعتماد يجب أن تكون pending أو approved أو rejected أو all');
+  }
+  let limit = Number(query.get('limit') || 200);
+  if (!Number.isInteger(limit) || limit < 1) limit = 200;
+  limit = Math.min(limit, 1000);
+  const clauses = ["m.company_id = ?", "m.type = 'expense'"];
+  const params = [user.company_id];
+  if (status !== 'all') { clauses.push('m.approval_status = ?'); params.push(status); }
+  const where = clauses.join(' AND ');
+  const movements = movementsQuery(where, params, limit);
+  const countRow = db.prepare(
+    `SELECT COUNT(*) AS n FROM movements m WHERE ${where}`).get(...params);
+  return { movements, count: countRow.n, status, limit };
 });
 
 route('POST', '/api/manager/employees/:id/reset-password', ({ params, user }) => {
@@ -717,6 +1591,8 @@ route('PATCH', '/api/manager/employees/:id', ({ body, params, user }) => {
   if (body.active !== undefined) {
     if (typeof body.active !== 'boolean') throw bad('قيمة التفعيل يجب أن تكون true أو false');
     active = body.active ? 1 : 0;
+    // Reactivating counts against the plan's employee limit again.
+    if (active && !employee.active) requireEmployeeSlot(user.company_id);
   }
   db.prepare('UPDATE users SET name = ?, department = ?, active = ? WHERE id = ?')
     .run(name, department, active, employee.id);
@@ -734,11 +1610,26 @@ route('GET', '/api/employee/me', ({ user }) => {
     WHERE employee_id = ? AND project <> '' ORDER BY project`).all(user.id)
     .map((r) => r.project);
   const company = db.prepare('SELECT * FROM companies WHERE id = ?').get(user.company_id);
+  const threshold = effectiveThreshold(user);
+  const unread = db.prepare(
+    'SELECT COUNT(*) AS n FROM notifications WHERE recipient_user_id = ? AND read_at IS NULL')
+    .get(user.id).n;
   return {
     user: publicUser(user), company: publicCompany(company),
     balance: totals.balance, totals,
     movements: movementsQuery('m.employee_id = ?', [user.id]),
     projects,
+    settlements: settlementsFor('employee_id = ?', [user.id]),
+    currentPeriod: currentPeriod(user.id),
+    alerts: [...subscriptionAlerts(user.company_id), ...employeeAlerts(user, threshold)],
+    settings: {
+      lowBalanceThreshold: user.low_balance_threshold != null
+        ? round2(user.low_balance_threshold) : null,
+      companyLowBalanceThreshold: company.low_balance_threshold != null
+        ? round2(company.low_balance_threshold) : null,
+      effectiveLowBalanceThreshold: threshold,
+    },
+    unreadNotifications: unread,
   };
 });
 
@@ -750,28 +1641,89 @@ route('POST', '/api/employee/movements', ({ body, user }) => {
   if (body.type !== 'expense' && body.type !== 'return') {
     throw bad('نوع الحركة يجب أن يكون expense أو return');
   }
+  requireWritableSubscription(user.company_id);
   const amount = validAmount(body.amount);
   const split = body.type === 'expense'
     ? validPaymentSplit(body, amount)
     : { paymentSource: 'custody', custodyAmount: amount, personalAmount: 0 };
-  const movement = insertMovement({
-    companyId: user.company_id, employeeId: user.id, type: body.type,
-    amount, ...split,
-    description: optString(body, 'description'),
-    project: optString(body, 'project'),
-    supplier: optString(body, 'supplier'),
-    paymentMethod: optString(body, 'paymentMethod', { max: 100 }),
-    invoiceNumber: optString(body, 'invoiceNumber', { max: 100 }),
-    attachmentData: validAttachment(body.attachmentDataUrl),
-    createdBy: user.id,
-  });
+  const supplier = optString(body, 'supplier');
+  const invoiceNumber = optString(body, 'invoiceNumber', { max: 100 });
+  const description = optString(body, 'description');
+  // Duplicate / unusual-amount warnings never block saving. A new expense
+  // is saved as 'pending' manager approval and deducted from the balance
+  // immediately; approval later changes nothing, rejection returns it.
+  const warnings = body.type === 'expense'
+    ? expenseWarnings(user.id, { amount, supplier, invoiceNumber }) : [];
+  let movement;
+  db.exec('BEGIN');
+  try {
+    movement = insertMovement({
+      companyId: user.company_id, employeeId: user.id, type: body.type,
+      amount, ...split,
+      description,
+      project: optString(body, 'project'),
+      supplier,
+      paymentMethod: optString(body, 'paymentMethod', { max: 100 }),
+      invoiceNumber,
+      attachmentData: validAttachment(body.attachmentDataUrl),
+      approvalStatus: body.type === 'expense' ? 'pending' : 'approved',
+      createdBy: user.id,
+    });
+    notifyManagers(user.company_id, {
+      type: body.type === 'expense' ? 'expense_approval_requested' : 'return_created',
+      title: body.type === 'expense' ? 'طلب اعتماد مصروف' : 'إرجاع عهدة',
+      body: body.type === 'expense'
+        ? `سجّل ${user.name} مصروفاً ${amountText(user.company_id, amount)}${supplier ? ` لدى ${supplier}` : ''}${description ? ` — ${description}` : ''} بانتظار اعتمادك (خُصم من رصيده مؤقتاً)`
+        : `أرجع ${user.name} مبلغ ${amountText(user.company_id, amount)} من العهدة${description ? ` — ${description}` : ''}`,
+      movementId: movement.id, employeeId: user.id,
+    });
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
   return {
     status: 201,
     data: {
       movement: publicMovement(movement), balance: employeeBalance(user.id),
-      totals: employeeTotals(user.id),
+      totals: employeeTotals(user.id), warnings,
     },
   };
+});
+
+// ---- notifications (own inbox only, both roles)
+route('GET', '/api/notifications', ({ query, user }) => {
+  let limit = Number(query.get('limit') || 100);
+  if (!Number.isInteger(limit) || limit < 1) limit = 100;
+  limit = Math.min(limit, 500);
+  const unreadOnly = ['1', 'true'].includes(String(query.get('unreadOnly') || '').toLowerCase());
+  const rows = db.prepare(`
+    SELECT * FROM notifications WHERE recipient_user_id = ?
+    ${unreadOnly ? 'AND read_at IS NULL' : ''}
+    ORDER BY created_at DESC, id DESC LIMIT ?`).all(user.id, limit);
+  const unreadCount = db.prepare(
+    'SELECT COUNT(*) AS n FROM notifications WHERE recipient_user_id = ? AND read_at IS NULL')
+    .get(user.id).n;
+  return { notifications: rows.map(publicNotification), unreadCount };
+});
+
+route('POST', '/api/notifications/read-all', ({ user }) => {
+  const info = db.prepare(
+    'UPDATE notifications SET read_at = ? WHERE recipient_user_id = ? AND read_at IS NULL')
+    .run(nowIso(), user.id);
+  return { ok: true, updated: Number(info.changes), unreadCount: 0 };
+});
+
+route('POST', '/api/notifications/:id/read', ({ params, user }) => {
+  const row = db.prepare(
+    'SELECT * FROM notifications WHERE id = ? AND recipient_user_id = ?')
+    .get(Number(params.id), user.id);
+  if (!row) throw notFound('الإشعار غير موجود');
+  if (!row.read_at) {
+    db.prepare('UPDATE notifications SET read_at = ? WHERE id = ?').run(nowIso(), row.id);
+    row.read_at = nowIso();
+  }
+  const unreadCount = db.prepare(
+    'SELECT COUNT(*) AS n FROM notifications WHERE recipient_user_id = ? AND read_at IS NULL')
+    .get(user.id).n;
+  return { ok: true, notification: publicNotification(row), unreadCount };
 });
 
 // ---- shared movements / report
@@ -788,6 +1740,26 @@ route('DELETE', '/api/movements/:id', ({ params, user }) => {
   if (user.role === 'employee' && m.type === 'custody') {
     throw forbidden('الموظف لا يستطيع حذف حركات العهدة');
   }
+  requireWritableSubscription(user.company_id);
+  if (m.type === 'expense' && (m.approval_status || 'approved') === 'pending') {
+    throw new ApiError(409,
+      'هذا المصروف بانتظار اعتماد المدير المالي ولا يمكن حذفه — القرار للمدير',
+      'movement_pending_approval');
+  }
+  if (m.type === 'expense' && m.approval_status === 'rejected') {
+    throw new ApiError(409,
+      'المصروف المرفوض يبقى ظاهراً في السجل ولا يمكن حذفه',
+      'movement_rejected');
+  }
+  // A movement inside a settled (closed) period is part of that period's
+  // snapshot report; deleting it would falsify the settlement.
+  const settled = db.prepare(
+    'SELECT MAX(to_movement_id) AS cutoff FROM settlements WHERE employee_id = ?')
+    .get(m.employee_id);
+  if (settled.cutoff && m.id <= settled.cutoff) {
+    throw new ApiError(409,
+      'هذه الحركة ضمن فترة عهدة مقفلة بالتسوية ولا يمكن حذفها', 'movement_settled');
+  }
   db.prepare('DELETE FROM movements WHERE id = ?').run(m.id);
   return { ok: true, balance: employeeBalance(m.employee_id) };
 });
@@ -799,6 +1771,12 @@ route('GET', '/api/movements/:id/attachment', ({ params, user }) => {
 });
 
 route('GET', '/api/report', ({ query, user }) => {
+  // format: omitted/'standard' = the original report; 'accounting' adds
+  // double-entry debit/credit rows (same movements, same scoping).
+  const format = (query.get('format') || 'standard').toLowerCase();
+  if (!['standard', 'accounting'].includes(format)) {
+    throw bad('صيغة التقرير يجب أن تكون standard أو accounting');
+  }
   const clauses = ['m.company_id = ?'];
   const params = [user.company_id];
   const totalClauses = ['company_id = ?'];
@@ -812,53 +1790,157 @@ route('GET', '/api/report', ({ query, user }) => {
     clauses.push('m.employee_id = ?'); params.push(employee.id);
     totalClauses.push('employee_id = ?'); totalParams.push(employee.id);
   }
-  const from = query.get('from');
-  const to = query.get('to');
-  if (from) {
-    const fromIso = /^\d{4}-\d{2}-\d{2}$/.test(from) ? `${from}T00:00:00.000Z` : from;
-    if (Number.isNaN(Date.parse(fromIso))) throw bad('تاريخ البداية غير صحيح');
-    clauses.push('m.created_at >= ?'); params.push(new Date(fromIso).toISOString());
-    totalClauses.push('created_at >= ?'); totalParams.push(new Date(fromIso).toISOString());
-  }
-  if (to) {
-    let toExclusive;
-    if (/^\d{4}-\d{2}-\d{2}$/.test(to)) {
-      toExclusive = new Date(`${to}T00:00:00.000Z`);
-      toExclusive.setUTCDate(toExclusive.getUTCDate() + 1);
-    } else {
-      toExclusive = new Date(to);
-      if (Number.isNaN(toExclusive.getTime())) throw bad('تاريخ النهاية غير صحيح');
-      toExclusive = new Date(toExclusive.getTime() + 1);
-    }
-    if (Number.isNaN(toExclusive.getTime())) throw bad('تاريخ النهاية غير صحيح');
-    clauses.push('m.created_at < ?'); params.push(toExclusive.toISOString());
-    totalClauses.push('created_at < ?'); totalParams.push(toExclusive.toISOString());
-  }
+  const range = dateRangeClauses(query, 'm.');
+  clauses.push(...range.clauses); params.push(...range.params);
+  const totalRange = dateRangeClauses(query, '');
+  totalClauses.push(...totalRange.clauses); totalParams.push(...totalRange.params);
   // An employee's report is always scoped to their own movements only.
   const subjectId = user.role === 'employee' ? user.id
     : (query.get('employeeId') ? Number(query.get('employeeId')) : null);
   const overall = subjectId ? employeeTotals(subjectId) : null;
   const company = db.prepare('SELECT * FROM companies WHERE id = ?').get(user.company_id);
+  // Report data carries NO invoice images and NO category: movements keep
+  // only hasAttachment (a boolean) plus approval status; the invoice photo
+  // itself is fetched separately via GET /api/movements/:id/attachment.
+  // Profile photos are stripped from report rows too, keeping it light.
+  const movements = movementsQuery(clauses.join(' AND '), params, 5000)
+    .map(({ employeeAvatarDataUrl, ...rest }) => rest);
+  // Settlements in scope: the subject employee's, or the whole company's
+  // for a company-scope manager report; from/to filter on settled_at.
+  const settleClauses = ['company_id = ?'];
+  const settleParams = [user.company_id];
+  if (subjectId) { settleClauses.push('employee_id = ?'); settleParams.push(subjectId); }
+  if (range.clauses.length) {
+    for (let i = 0; i < range.clauses.length; i++) {
+      settleClauses.push(range.clauses[i].replace('m.created_at', 'settled_at'));
+      settleParams.push(range.params[i]);
+    }
+  }
   return {
+    format,
     scope: user.role === 'employee' ? 'own' : (subjectId ? 'employee' : 'company'),
     currency: companyCurrency(user.company_id),
     company: publicCompany(company, { manager: user.role === 'manager' }),
     employee: subjectId ? (() => {
       const e = db.prepare('SELECT * FROM users WHERE id = ?').get(subjectId);
-      return e ? { id: e.id, name: e.name, email: e.email, department: e.department } : null;
+      if (!e) return null;
+      const summary = employeeSummary(e);
+      return {
+        id: e.id, name: e.name, email: e.email, department: e.department,
+        balance: summary.balance,
+        custodyTotal: summary.custodyTotal, expenseTotal: summary.expenseTotal,
+        returnTotal: summary.returnTotal, personalDue: summary.personalDue,
+        pendingExpenseTotal: summary.pendingExpenseTotal,
+        pendingApprovalCount: summary.pendingApprovalCount,
+        rejectedExpenseTotal: summary.rejectedExpenseTotal,
+        lastMovementAt: summary.lastMovementAt,
+      };
     })() : null,
-    movements: movementsQuery(clauses.join(' AND '), params, 5000),
+    movements,
     totals: totalsFor(totalClauses.join(' AND '), totalParams),
     // Remaining custody balance overall (not just the report period).
     balance: overall ? overall.balance : totalsFor('company_id = ?', [user.company_id]).balance,
     overallTotals: overall,
+    settlements: settlementsFor(settleClauses.join(' AND '), settleParams),
+    currentPeriod: subjectId ? currentPeriod(subjectId) : null,
+    ...(format === 'accounting'
+      ? { accounting: { currency: companyCurrency(user.company_id), ...accountingEntries(movements) } }
+      : {}),
   };
+});
+
+// ---- program owner (OHDA_OWNER_EMAIL): companies, plans, limits.
+// No payment gateway exists; the owner activates a plan manually after
+// payment outside the system. No secrets are exposed here: no password
+// hashes, no tokens, no tax/CR numbers, no movement data.
+function requireOwner(user) {
+  if (!isOwner(user)) throw forbidden('هذه العملية لمالك البرنامج فقط');
+}
+function ownerCompanyRow(c) {
+  const managers = db.prepare(
+    "SELECT id, name, email FROM users WHERE company_id = ? AND role = 'manager' ORDER BY id")
+    .all(c.id);
+  return {
+    id: c.id, name: c.name, currency: c.currency || 'SAR', createdAt: c.created_at,
+    managers, employeeCount: activeEmployeeCount(c.id),
+    subscription: subscriptionInfo(c.id),
+  };
+}
+
+route('GET', '/api/owner/companies', ({ user }) => {
+  requireOwner(user);
+  const companies = db.prepare('SELECT * FROM companies ORDER BY id').all();
+  return {
+    companies: companies.map(ownerCompanyRow),
+    plans: Object.entries(PLAN_EMPLOYEE_LIMITS).map(([plan, employeeLimit]) => ({
+      plan, planLabel: PLAN_LABELS[plan], employeeLimit,
+    })),
+  };
+});
+
+// PATCH { plan?, status?, employeeLimit?, currentPeriodEnd? }
+// - employeeLimit: positive integer override, or null to clear the
+//   override and fall back to the plan limit (enterprise = unlimited).
+// - Activating a paid plan (plan != trial) without an explicit status
+//   sets status 'active'; returning to trial sets 'trialing'. If the
+//   resulting period already ended and no currentPeriodEnd is given, a
+//   fresh period starts now (30 days paid / 14 days trial) so activation
+//   actually restores full access.
+route('PATCH', '/api/owner/companies/:id', ({ body, params, user }) => {
+  requireOwner(user);
+  const company = db.prepare('SELECT * FROM companies WHERE id = ?').get(Number(params.id));
+  if (!company) throw notFound('الشركة غير موجودة');
+  const sub = db.prepare('SELECT * FROM subscriptions WHERE company_id = ?').get(company.id);
+  let plan = sub.plan;
+  let status = sub.status;
+  let employeeLimit = sub.employee_limit;
+  let periodEnd = sub.current_period_end;
+  if (body.plan !== undefined) {
+    if (!Object.prototype.hasOwnProperty.call(PLAN_EMPLOYEE_LIMITS, body.plan)) {
+      throw bad(`الباقة يجب أن تكون واحدة من: ${Object.keys(PLAN_EMPLOYEE_LIMITS).join('، ')}`);
+    }
+    plan = body.plan;
+    if (body.status === undefined) status = plan === 'trial' ? 'trialing' : 'active';
+  }
+  if (body.status !== undefined) {
+    if (!SUBSCRIPTION_STATUSES.includes(body.status)) {
+      throw bad(`الحالة يجب أن تكون واحدة من: ${SUBSCRIPTION_STATUSES.join('، ')}`);
+    }
+    status = body.status;
+  }
+  if (body.employeeLimit !== undefined) {
+    if (body.employeeLimit === null) {
+      employeeLimit = null;
+    } else if (Number.isInteger(body.employeeLimit) && body.employeeLimit >= 0 &&
+               body.employeeLimit <= 100000) {
+      employeeLimit = body.employeeLimit;
+    } else {
+      throw bad('حد الموظفين يجب أن يكون عدداً صحيحاً لا يقل عن صفر، أو null لحد الباقة');
+    }
+  }
+  if (body.currentPeriodEnd !== undefined) {
+    if (Number.isNaN(Date.parse(body.currentPeriodEnd))) {
+      throw bad('تاريخ انتهاء الفترة غير صحيح');
+    }
+    periodEnd = new Date(body.currentPeriodEnd).toISOString();
+  } else if ((status === 'active' || status === 'trialing') &&
+             Date.parse(periodEnd) <= Date.now() &&
+             (body.plan !== undefined || body.status !== undefined)) {
+    const days = plan === 'trial' ? TRIAL_DAYS : 30;
+    periodEnd = new Date(Date.now() + days * 86400e3).toISOString();
+  }
+  db.prepare(
+    `UPDATE subscriptions SET plan = ?, status = ?, employee_limit = ?,
+       current_period_end = ? WHERE company_id = ?`)
+    .run(plan, status, employeeLimit, periodEnd, company.id);
+  const fresh = db.prepare('SELECT * FROM companies WHERE id = ?').get(company.id);
+  return { company: ownerCompanyRow(fresh) };
 });
 
 // ---------------------------------------------------------------- server
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
 
@@ -872,7 +1954,8 @@ const server = http.createServer(async (req, res) => {
       params[key] = decodeURIComponent(matched.regex.exec(pathname)[i + 1]);
     });
     const body = ['POST', 'PATCH', 'PUT'].includes(req.method) ? await readBody(req) : {};
-    const ctx = { body, params, query: url.searchParams, user: null, session: null };
+    const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress;
+    const ctx = { body, params, query: url.searchParams, user: null, session: null, ip };
     if (matched.auth) Object.assign(ctx, authenticate(req));
     const result = await matched.handler(ctx);
     if (result && typeof result === 'object' && 'status' in result && 'data' in result) {
@@ -880,7 +1963,10 @@ const server = http.createServer(async (req, res) => {
     }
     return sendJson(res, 200, result ?? { ok: true });
   } catch (err) {
-    if (err instanceof ApiError) return sendJson(res, err.status, { error: err.message });
+    if (err instanceof ApiError) {
+      return sendJson(res, err.status,
+        { error: err.message, ...(err.code ? { code: err.code } : {}) });
+    }
     console.error(err);
     return sendJson(res, 500, { error: 'حدث خطأ في الخادم، حاول مرة أخرى' });
   }
