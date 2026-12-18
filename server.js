@@ -19,7 +19,7 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024; // attachment data URL (~2MB binary) + J
 const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024; // decoded size
 const SESSION_DAYS = 30; // sliding: active sessions are renewed (see authenticate)
 const TRIAL_DAYS = 14;
-const SERVER_VERSION = '2026-12-18.5';
+const SERVER_VERSION = '2026-12-18.6';
 const MAX_AVATAR_BYTES = 512 * 1024; // decoded profile photo size
 // Program owner: only a manager account whose email exactly matches this
 // environment variable (case-insensitive) may use /api/owner/*. The value
@@ -123,10 +123,13 @@ db.exec(`
     created_at         TEXT NOT NULL
   );
 
-  -- Employee custody requests: an employee asks for custody, the manager
-  -- approves (which creates the real custody movement exactly once and
-  -- links it here) or rejects (no movement, no balance change). A request
-  -- itself never moves money while pending.
+  -- Employee custody requests: an employee asks for custody; the manager
+  -- approves (awareness/transfer intent ONLY — no movement is created and
+  -- the balance does not change; the manager adds the custody manually
+  -- with the actual transferred amount, which may differ from the request)
+  -- or rejects (likewise no movement, no balance change). A request itself
+  -- never moves money. created_movement_id is legacy (pre-2026-12-18.6
+  -- approvals created a movement) and stays null for new decisions.
   CREATE TABLE IF NOT EXISTS custody_requests (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     company_id          INTEGER NOT NULL REFERENCES companies(id),
@@ -736,8 +739,9 @@ function publicCustodyRequest(cr) {
     decidedBy: cr.decided_by != null ? cr.decided_by : null,
     decidedByName: cr.decided_by_name || null,
     decidedAt: cr.decided_at || null,
-    // The custody movement created by approval (null while pending and
-    // after rejection). Both names carry the same id.
+    // Legacy link to a movement created by pre-2026-12-18.6 approvals.
+    // New approvals create NO movement, so this stays null. Both names
+    // carry the same id for compatibility.
     movementId: cr.created_movement_id != null ? cr.created_movement_id : null,
     createdMovementId: cr.created_movement_id != null ? cr.created_movement_id : null,
     createdAt: cr.created_at,
@@ -1694,12 +1698,11 @@ route('GET', '/api/manager/custody-requests', ({ query, user }) => {
 //   { decision: 'approved'|'rejected', note? }  (`status` alias accepted)
 // Only a manager of the SAME company may decide (another company's request
 // is 404, an employee is 403). Only a PENDING request can be decided — a
-// second decision is 409 and creates nothing. Approval, inside one
-// transaction, claims the request, creates the real custody movement
-// (amount + description from the request, createdBy = manager), links it
-// as createdMovementId, and notifies the employee; the balance rises by
-// the amount exactly once. Rejection creates no movement and changes no
-// balance. Blocked while the company subscription is read-only.
+// second decision is 409. NEITHER decision creates a movement or changes
+// the balance: approval only records that the manager knows of the request
+// and will transfer custody (possibly less than requested); he adds the
+// custody manually with the actual amount. The employee is notified either
+// way. Blocked while the company subscription is read-only.
 route('POST', '/api/manager/custody-requests/:id/decision', ({ body, params, user }) => {
   requireManager(user);
   const decision = body.decision ?? body.status;
@@ -1720,11 +1723,10 @@ route('POST', '/api/manager/custody-requests/:id/decision', ({ body, params, use
   }
   requireWritableSubscription(user.company_id, user);
   const employee = db.prepare('SELECT * FROM users WHERE id = ?').get(cr.employee_id);
-  let movement = null;
   db.exec('BEGIN');
   try {
     // The pending guard in the UPDATE claims the request atomically, so
-    // two racing decisions cannot both create a custody movement.
+    // two racing decisions cannot both be recorded.
     const info = db.prepare(
       `UPDATE custody_requests
        SET status = ?, decided_by = ?, decided_at = ?, decision_note = ?
@@ -1734,14 +1736,9 @@ route('POST', '/api/manager/custody-requests/:id/decision', ({ body, params, use
       throw new ApiError(409, 'تم البت في طلب العهدة هذا من قبل',
         'custody_request_already_decided');
     }
-    if (decision === 'approved') {
-      movement = insertMovement({
-        companyId: user.company_id, employeeId: cr.employee_id, type: 'custody',
-        amount: round2(cr.amount), description: cr.description, createdBy: user.id,
-      });
-      db.prepare('UPDATE custody_requests SET created_movement_id = ? WHERE id = ?')
-        .run(movement.id, cr.id);
-    }
+    // Approval adds NOTHING automatically: no movement, no balance change.
+    // The manager transfers and then adds the custody manually with the
+    // actual amount (which may be less than requested).
     const balance = employeeBalance(cr.employee_id);
     notifyUsers([cr.employee_id], {
       companyId: user.company_id,
@@ -1749,9 +1746,9 @@ route('POST', '/api/manager/custody-requests/:id/decision', ({ body, params, use
         ? 'custody_request_approved' : 'custody_request_rejected',
       title: decision === 'approved' ? 'تم اعتماد طلب عهدتك' : 'تم رفض طلب عهدتك',
       body: decision === 'approved'
-        ? `اعتمد المدير المالي طلب عهدتك ${amountText(user.company_id, cr.amount)} — ${cr.description}، وأُضيفت إلى رصيدك الذي أصبح ${amountText(user.company_id, balance)}`
+        ? `وافق المدير المالي على طلب عهدتك ${amountText(user.company_id, cr.amount)} — ${cr.description}، وسيحوّل لك العهدة (قد يكون المبلغ المحوّل مختلفاً عن المطلوب) وتُضاف إلى رصيدك عند إضافتها فعلياً. رصيدك الحالي ${amountText(user.company_id, balance)} لم يتغير بالموافقة${note ? `، ملاحظة: ${note}` : ''}`
         : `رفض المدير المالي طلب عهدتك ${amountText(user.company_id, cr.amount)} — ${cr.description}${note ? `، السبب: ${note}` : ''}، ولم يتغير رصيدك`,
-      movementId: movement ? movement.id : null,
+      movementId: null,
       custodyRequestId: cr.id, employeeId: cr.employee_id,
     });
     db.exec('COMMIT');
@@ -1759,7 +1756,7 @@ route('POST', '/api/manager/custody-requests/:id/decision', ({ body, params, use
   const totals = employeeTotals(cr.employee_id);
   return {
     custodyRequest: getCustodyRequest(cr.id),
-    movement: movement ? publicMovement(movement) : null,
+    movement: null,
     balance: totals.balance, totals,
     employee: employee ? employeeSummary(employee) : null,
   };
@@ -1998,9 +1995,9 @@ route('DELETE', '/api/movements/:id', ({ params, user }) => {
     throw forbidden('الموظف لا يستطيع حذف حركات العهدة');
   }
   requireWritableSubscription(user.company_id, user);
-  // The custody movement created by approving a custody request is the
-  // request's audit record; deleting it would silently undo an approved
-  // request and break the exactly-once link.
+  // Legacy: custody movements created by pre-2026-12-18.6 request approvals
+  // are those requests' audit records; deleting one would silently undo an
+  // approved request. New approvals create no movement.
   const linkedRequest = db.prepare(
     'SELECT id FROM custody_requests WHERE created_movement_id = ?').get(m.id);
   if (linkedRequest) {
