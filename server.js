@@ -19,7 +19,7 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024; // attachment data URL (~2MB binary) + J
 const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024; // decoded size
 const SESSION_DAYS = 30; // sliding: active sessions are renewed (see authenticate)
 const TRIAL_DAYS = 14;
-const SERVER_VERSION = '2026-12-18.4';
+const SERVER_VERSION = '2026-12-18.5';
 const MAX_AVATAR_BYTES = 512 * 1024; // decoded profile photo size
 // Program owner: only a manager account whose email exactly matches this
 // environment variable (case-insensitive) may use /api/owner/*. The value
@@ -123,6 +123,29 @@ db.exec(`
     created_at         TEXT NOT NULL
   );
 
+  -- Employee custody requests: an employee asks for custody, the manager
+  -- approves (which creates the real custody movement exactly once and
+  -- links it here) or rejects (no movement, no balance change). A request
+  -- itself never moves money while pending.
+  CREATE TABLE IF NOT EXISTS custody_requests (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id          INTEGER NOT NULL REFERENCES companies(id),
+    employee_id         INTEGER NOT NULL REFERENCES users(id),
+    amount              REAL NOT NULL CHECK (amount > 0),
+    description         TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending','approved','rejected')),
+    decision_note       TEXT NOT NULL DEFAULT '',
+    decided_by          INTEGER REFERENCES users(id),
+    decided_at          TEXT,
+    created_movement_id INTEGER REFERENCES movements(id) ON DELETE SET NULL,
+    created_at          TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_custody_requests_company
+    ON custody_requests(company_id, status, created_at);
+  CREATE INDEX IF NOT EXISTS idx_custody_requests_employee
+    ON custody_requests(employee_id, created_at);
+
   -- In-app notifications (no SMS / push service is connected).
   CREATE TABLE IF NOT EXISTS notifications (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -132,6 +155,7 @@ db.exec(`
     title             TEXT NOT NULL,
     body              TEXT NOT NULL DEFAULT '',
     movement_id       INTEGER REFERENCES movements(id) ON DELETE SET NULL,
+    custody_request_id INTEGER REFERENCES custody_requests(id) ON DELETE SET NULL,
     employee_id       INTEGER REFERENCES users(id),
     read_at           TEXT,
     created_at        TEXT NOT NULL
@@ -239,6 +263,10 @@ db.exec(`
   addColumn('users', 'low_balance_threshold', 'low_balance_threshold REAL');
   addColumn('companies', 'low_balance_threshold', 'low_balance_threshold REAL');
   addColumn('subscriptions', 'employee_limit', 'employee_limit INTEGER');
+  // 2026-12-18.5: custody_requests is created above with
+  // CREATE TABLE IF NOT EXISTS (covers old databases); an existing
+  // notifications table only needs the link column added.
+  addColumn('notifications', 'custody_request_id', 'custody_request_id INTEGER');
   // A company from a very old database might have no subscription row.
   // Give it a fresh 14-day trial from migration time instead of expiring
   // it instantly — no silent cut-off.
@@ -477,9 +505,17 @@ function subscriptionInfo(companyId) {
 }
 // Block writes that create financial records when the subscription is
 // read-only, with an explicit reason — never a silent failure.
-function requireWritableSubscription(companyId) {
+function requireWritableSubscription(companyId, user = null) {
   const sub = subscriptionInfo(companyId);
   if (sub.accessLevel === 'read_only') {
+    // Employees are still blocked, but are not shown subscription details:
+    // they get a generic read-only message and code. Managers keep the
+    // explicit subscription reason.
+    if (user && user.role === 'employee') {
+      throw new ApiError(403,
+        'الإضافة متوقفة حالياً والحساب للاطلاع فقط، وبياناتك محفوظة. تواصل مع المدير المالي',
+        'company_read_only');
+    }
     throw new ApiError(403,
       'انتهت فترة اشتراك الشركة، الحساب الآن للاطلاع والتقارير فقط وبياناتك محفوظة. جدّد الاشتراك لاستئناف الإضافة',
       'subscription_read_only');
@@ -512,13 +548,15 @@ function publicCompany(c, { manager = false } = {}) {
     id: c.id, name: c.name, currency: c.currency || 'SAR', createdAt: c.created_at,
     lowBalanceThreshold: c.low_balance_threshold != null
       ? round2(c.low_balance_threshold) : null,
-    // Tax number / commercial registration are manager-only documentation
-    // data; employees never receive them.
+    // Tax number / commercial registration and the subscription are
+    // manager-only data; employees never receive them in any response
+    // (me / employee-me / report). Write limits are still enforced
+    // server-side for employees — see requireWritableSubscription.
     ...(manager ? {
       taxNumber: c.tax_number || '',
       commercialRegistration: c.commercial_registration || '',
+      subscription: subscriptionInfo(c.id),
     } : {}),
-    subscription: subscriptionInfo(c.id),
   };
 }
 function publicMovement(m) {
@@ -649,6 +687,9 @@ function employeeSummary(emp) {
     pendingApprovalCount: t.pendingApprovalCount,
     rejectedExpenseTotal: t.rejectedExpenses,
     returnTotal: t.returns, lastMovementAt: last.at || null,
+    pendingCustodyRequestCount: db.prepare(
+      "SELECT COUNT(*) AS n FROM custody_requests WHERE employee_id = ? AND status = 'pending'")
+      .get(emp.id).n,
     currentPeriod: period,
     lastSettlementAt: period.lastSettlementAt,
   };
@@ -659,16 +700,20 @@ function publicNotification(n) {
   return {
     id: n.id, type: n.type, title: n.title, body: n.body,
     movementId: n.movement_id != null ? n.movement_id : null,
+    custodyRequestId: n.custody_request_id != null ? n.custody_request_id : null,
     employeeId: n.employee_id != null ? n.employee_id : null,
     createdAt: n.created_at, readAt: n.read_at || null, isRead: !!n.read_at,
   };
 }
-function notifyUsers(recipientIds, { companyId, type, title, body, movementId = null, employeeId = null }) {
+function notifyUsers(recipientIds, { companyId, type, title, body, movementId = null,
+  custodyRequestId = null, employeeId = null }) {
   const stmt = db.prepare(`
     INSERT INTO notifications (company_id, recipient_user_id, type, title, body,
-      movement_id, employee_id, created_at) VALUES (?,?,?,?,?,?,?,?)`);
+      movement_id, custody_request_id, employee_id, created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`);
   for (const recipientId of recipientIds) {
-    stmt.run(companyId, recipientId, type, title, body, movementId, employeeId, nowIso());
+    stmt.run(companyId, recipientId, type, title, body, movementId,
+      custodyRequestId, employeeId, nowIso());
   }
 }
 function notifyManagers(companyId, payload) {
@@ -678,6 +723,42 @@ function notifyManagers(companyId, payload) {
   notifyUsers(managers, { companyId, ...payload });
 }
 const amountText = (companyId, amount) => `${round2(amount)} ${companyCurrency(companyId)}`;
+
+// ---------------------------------------------------------------- custody requests
+function publicCustodyRequest(cr) {
+  return {
+    id: cr.id, companyId: cr.company_id, employeeId: cr.employee_id,
+    employeeName: cr.employee_name !== undefined ? cr.employee_name : undefined,
+    employeeAvatarDataUrl: cr.employee_avatar || null,
+    amount: round2(cr.amount), description: cr.description,
+    status: cr.status,
+    decisionNote: cr.decision_note || '',
+    decidedBy: cr.decided_by != null ? cr.decided_by : null,
+    decidedByName: cr.decided_by_name || null,
+    decidedAt: cr.decided_at || null,
+    // The custody movement created by approval (null while pending and
+    // after rejection). Both names carry the same id.
+    movementId: cr.created_movement_id != null ? cr.created_movement_id : null,
+    createdMovementId: cr.created_movement_id != null ? cr.created_movement_id : null,
+    createdAt: cr.created_at,
+  };
+}
+function custodyRequestsQuery(where, params, limit = 200) {
+  return db.prepare(`
+    SELECT cr.*, u.name AS employee_name, u.avatar_data AS employee_avatar,
+           d.name AS decided_by_name
+    FROM custody_requests cr
+    JOIN users u ON u.id = cr.employee_id
+    LEFT JOIN users d ON d.id = cr.decided_by
+    WHERE ${where} ORDER BY cr.created_at DESC, cr.id DESC LIMIT ?`)
+    .all(...params, limit).map(publicCustodyRequest);
+}
+function getCustodyRequest(id) {
+  return custodyRequestsQuery('cr.id = ?', [id], 1)[0] || null;
+}
+const pendingCustodyRequestCountFor = (where, params) => db.prepare(
+  `SELECT COUNT(*) AS n FROM custody_requests WHERE ${where} AND status = 'pending'`)
+  .get(...params).n;
 
 // ---------------------------------------------------------------- settlements / periods
 function publicSettlement(s) {
@@ -1225,9 +1306,13 @@ route('GET', '/api/manager/dashboard', ({ user }) => {
   const unread = db.prepare(
     'SELECT COUNT(*) AS n FROM notifications WHERE recipient_user_id = ? AND read_at IS NULL')
     .get(user.id).n;
+  const pendingCustodyRequests = custodyRequestsQuery(
+    "cr.company_id = ? AND cr.status = 'pending'", [user.company_id], 200);
+  const pendingCustodyRequestCount =
+    pendingCustodyRequestCountFor('company_id = ?', [user.company_id]);
   return {
     company: publicCompany(company, { manager: true }),
-    totals: { ...t, employees: employees.length },
+    totals: { ...t, employees: employees.length, pendingCustodyRequestCount },
     employees: employees.map(employeeSummary),
     latestExpenses: movementsQuery("m.company_id = ? AND m.type = 'expense'",
       [user.company_id], 50),
@@ -1236,6 +1321,11 @@ route('GET', '/api/manager/dashboard', ({ user }) => {
     pendingApprovals: movementsQuery(
       "m.company_id = ? AND m.type = 'expense' AND m.approval_status = 'pending'",
       [user.company_id], 200),
+    // Employee custody requests awaiting this manager's decision. They
+    // move no money until approved (approval creates the custody movement).
+    pendingCustodyRequests,
+    pendingCustodyRequestCount,
+    pendingCustodyRequestsCount: pendingCustodyRequestCount,
     alerts: [
       ...subscriptionAlerts(user.company_id),
       ...employees.flatMap((emp) => employeeAlerts(emp, threshold)),
@@ -1360,6 +1450,9 @@ route('GET', '/api/manager/employees/:id', ({ params, user }) => {
     employee: { ...publicUser(employee), ...employeeSummary(employee) },
     movements: movementsQuery('m.employee_id = ?', [employee.id]),
     settlements: settlementsFor('employee_id = ?', [employee.id]),
+    custodyRequests: custodyRequestsQuery('cr.employee_id = ?', [employee.id]),
+    pendingCustodyRequestCount:
+      pendingCustodyRequestCountFor('employee_id = ?', [employee.id]),
     currentPeriod: currentPeriod(employee.id),
     alerts: employeeAlerts(employee, effectiveThreshold(user)),
   };
@@ -1571,6 +1664,107 @@ route('GET', '/api/manager/approvals', ({ query, user }) => {
   return { movements, count: countRow.n, status, limit };
 });
 
+// ---- employee custody requests (manager decision)
+// GET /api/manager/custody-requests?status=pending|approved|rejected|all
+// (default pending, the decision queue; own company only)
+route('GET', '/api/manager/custody-requests', ({ query, user }) => {
+  requireManager(user);
+  const status = (query.get('status') || 'pending').toLowerCase();
+  if (!['pending', 'approved', 'rejected', 'all'].includes(status)) {
+    throw bad('حالة طلب العهدة يجب أن تكون pending أو approved أو rejected أو all');
+  }
+  let limit = Number(query.get('limit') || 200);
+  if (!Number.isInteger(limit) || limit < 1) limit = 200;
+  limit = Math.min(limit, 1000);
+  const clauses = ['cr.company_id = ?'];
+  const params = [user.company_id];
+  if (status !== 'all') { clauses.push('cr.status = ?'); params.push(status); }
+  const where = clauses.join(' AND ');
+  const custodyRequests = custodyRequestsQuery(where, params, limit);
+  const countRow = db.prepare(
+    `SELECT COUNT(*) AS n FROM custody_requests cr WHERE ${where}`).get(...params);
+  return {
+    custodyRequests, count: countRow.n, status, limit,
+    pendingCustodyRequestCount:
+      pendingCustodyRequestCountFor('company_id = ?', [user.company_id]),
+  };
+});
+
+// POST /api/manager/custody-requests/:id/decision
+//   { decision: 'approved'|'rejected', note? }  (`status` alias accepted)
+// Only a manager of the SAME company may decide (another company's request
+// is 404, an employee is 403). Only a PENDING request can be decided — a
+// second decision is 409 and creates nothing. Approval, inside one
+// transaction, claims the request, creates the real custody movement
+// (amount + description from the request, createdBy = manager), links it
+// as createdMovementId, and notifies the employee; the balance rises by
+// the amount exactly once. Rejection creates no movement and changes no
+// balance. Blocked while the company subscription is read-only.
+route('POST', '/api/manager/custody-requests/:id/decision', ({ body, params, user }) => {
+  requireManager(user);
+  const decision = body.decision ?? body.status;
+  if (!['approved', 'rejected'].includes(decision)) {
+    throw bad('قرار طلب العهدة يجب أن يكون approved أو rejected');
+  }
+  const note = optString(body, 'note', { max: 500 });
+  const cr = db.prepare(
+    'SELECT * FROM custody_requests WHERE id = ? AND company_id = ?')
+    .get(Number(params.id), user.company_id);
+  if (!cr) throw notFound('طلب العهدة غير موجود');
+  if (cr.status !== 'pending') {
+    throw new ApiError(409,
+      cr.status === 'approved'
+        ? 'طلب العهدة هذا معتمد من قبل ولا يمكن تغيير القرار'
+        : 'طلب العهدة هذا مرفوض من قبل ولا يمكن تغيير القرار',
+      'custody_request_already_decided');
+  }
+  requireWritableSubscription(user.company_id, user);
+  const employee = db.prepare('SELECT * FROM users WHERE id = ?').get(cr.employee_id);
+  let movement = null;
+  db.exec('BEGIN');
+  try {
+    // The pending guard in the UPDATE claims the request atomically, so
+    // two racing decisions cannot both create a custody movement.
+    const info = db.prepare(
+      `UPDATE custody_requests
+       SET status = ?, decided_by = ?, decided_at = ?, decision_note = ?
+       WHERE id = ? AND status = 'pending'`)
+      .run(decision, user.id, nowIso(), note, cr.id);
+    if (Number(info.changes) !== 1) {
+      throw new ApiError(409, 'تم البت في طلب العهدة هذا من قبل',
+        'custody_request_already_decided');
+    }
+    if (decision === 'approved') {
+      movement = insertMovement({
+        companyId: user.company_id, employeeId: cr.employee_id, type: 'custody',
+        amount: round2(cr.amount), description: cr.description, createdBy: user.id,
+      });
+      db.prepare('UPDATE custody_requests SET created_movement_id = ? WHERE id = ?')
+        .run(movement.id, cr.id);
+    }
+    const balance = employeeBalance(cr.employee_id);
+    notifyUsers([cr.employee_id], {
+      companyId: user.company_id,
+      type: decision === 'approved'
+        ? 'custody_request_approved' : 'custody_request_rejected',
+      title: decision === 'approved' ? 'تم اعتماد طلب عهدتك' : 'تم رفض طلب عهدتك',
+      body: decision === 'approved'
+        ? `اعتمد المدير المالي طلب عهدتك ${amountText(user.company_id, cr.amount)} — ${cr.description}، وأُضيفت إلى رصيدك الذي أصبح ${amountText(user.company_id, balance)}`
+        : `رفض المدير المالي طلب عهدتك ${amountText(user.company_id, cr.amount)} — ${cr.description}${note ? `، السبب: ${note}` : ''}، ولم يتغير رصيدك`,
+      movementId: movement ? movement.id : null,
+      custodyRequestId: cr.id, employeeId: cr.employee_id,
+    });
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  const totals = employeeTotals(cr.employee_id);
+  return {
+    custodyRequest: getCustodyRequest(cr.id),
+    movement: movement ? publicMovement(movement) : null,
+    balance: totals.balance, totals,
+    employee: employee ? employeeSummary(employee) : null,
+  };
+});
+
 route('POST', '/api/manager/employees/:id/reset-password', ({ params, user }) => {
   requireManager(user);
   const employee = getCompanyEmployee(user.company_id, Number(params.id));
@@ -1620,8 +1814,13 @@ route('GET', '/api/employee/me', ({ user }) => {
     movements: movementsQuery('m.employee_id = ?', [user.id]),
     projects,
     settlements: settlementsFor('employee_id = ?', [user.id]),
+    custodyRequests: custodyRequestsQuery('cr.employee_id = ?', [user.id]),
+    pendingCustodyRequestCount:
+      pendingCustodyRequestCountFor('employee_id = ?', [user.id]),
     currentPeriod: currentPeriod(user.id),
-    alerts: [...subscriptionAlerts(user.company_id), ...employeeAlerts(user, threshold)],
+    // Employees never receive subscription alerts; the manager sees them
+    // on the dashboard. Their own custody alerts still show.
+    alerts: employeeAlerts(user, threshold),
     settings: {
       lowBalanceThreshold: user.low_balance_threshold != null
         ? round2(user.low_balance_threshold) : null,
@@ -1633,6 +1832,64 @@ route('GET', '/api/employee/me', ({ user }) => {
   };
 });
 
+// POST /api/employee/custody-requests { amount, description }
+// Creates a PENDING request only — no movement, no balance change — and
+// notifies the company's managers. Blocked while the company is
+// read-only (generic message for employees, no subscription details).
+route('POST', '/api/employee/custody-requests', ({ body, user }) => {
+  requireEmployee(user);
+  requireWritableSubscription(user.company_id, user);
+  const amount = validAmount(body.amount);
+  const description = reqString(body, 'description', 'وصف طلب العهدة', { max: 500 });
+  let requestId;
+  db.exec('BEGIN');
+  try {
+    const info = db.prepare(`
+      INSERT INTO custody_requests (company_id, employee_id, amount, description, created_at)
+      VALUES (?,?,?,?,?)`)
+      .run(user.company_id, user.id, amount, description, nowIso());
+    requestId = Number(info.lastInsertRowid);
+    notifyManagers(user.company_id, {
+      type: 'custody_request_created', title: 'طلب عهدة جديد',
+      body: `طلب ${user.name} عهدة ${amountText(user.company_id, amount)} — ${description} بانتظار قرارك`,
+      custodyRequestId: requestId, employeeId: user.id,
+    });
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  return {
+    status: 201,
+    data: {
+      custodyRequest: getCustodyRequest(requestId),
+      balance: employeeBalance(user.id),
+    },
+  };
+});
+
+// GET /api/employee/custody-requests?status=pending|approved|rejected|all
+// (default all — the employee's own request history, newest first)
+route('GET', '/api/employee/custody-requests', ({ query, user }) => {
+  requireEmployee(user);
+  const status = (query.get('status') || 'all').toLowerCase();
+  if (!['pending', 'approved', 'rejected', 'all'].includes(status)) {
+    throw bad('حالة طلب العهدة يجب أن تكون pending أو approved أو rejected أو all');
+  }
+  let limit = Number(query.get('limit') || 200);
+  if (!Number.isInteger(limit) || limit < 1) limit = 200;
+  limit = Math.min(limit, 1000);
+  const clauses = ['cr.employee_id = ?'];
+  const params = [user.id];
+  if (status !== 'all') { clauses.push('cr.status = ?'); params.push(status); }
+  const where = clauses.join(' AND ');
+  const custodyRequests = custodyRequestsQuery(where, params, limit);
+  const countRow = db.prepare(
+    `SELECT COUNT(*) AS n FROM custody_requests cr WHERE ${where}`).get(...params);
+  return {
+    custodyRequests, count: countRow.n, status, limit,
+    pendingCustodyRequestCount:
+      pendingCustodyRequestCountFor('employee_id = ?', [user.id]),
+  };
+});
+
 route('POST', '/api/employee/movements', ({ body, user }) => {
   requireEmployee(user);
   if (body.type === 'custody') {
@@ -1641,7 +1898,7 @@ route('POST', '/api/employee/movements', ({ body, user }) => {
   if (body.type !== 'expense' && body.type !== 'return') {
     throw bad('نوع الحركة يجب أن يكون expense أو return');
   }
-  requireWritableSubscription(user.company_id);
+  requireWritableSubscription(user.company_id, user);
   const amount = validAmount(body.amount);
   const split = body.type === 'expense'
     ? validPaymentSplit(body, amount)
@@ -1740,7 +1997,17 @@ route('DELETE', '/api/movements/:id', ({ params, user }) => {
   if (user.role === 'employee' && m.type === 'custody') {
     throw forbidden('الموظف لا يستطيع حذف حركات العهدة');
   }
-  requireWritableSubscription(user.company_id);
+  requireWritableSubscription(user.company_id, user);
+  // The custody movement created by approving a custody request is the
+  // request's audit record; deleting it would silently undo an approved
+  // request and break the exactly-once link.
+  const linkedRequest = db.prepare(
+    'SELECT id FROM custody_requests WHERE created_movement_id = ?').get(m.id);
+  if (linkedRequest) {
+    throw new ApiError(409,
+      'هذه العهدة ناتجة عن طلب عهدة معتمد ولا يمكن حذفها',
+      'custody_request_movement_locked');
+  }
   if (m.type === 'expense' && (m.approval_status || 'approved') === 'pending') {
     throw new ApiError(409,
       'هذا المصروف بانتظار اعتماد المدير المالي ولا يمكن حذفه — القرار للمدير',
